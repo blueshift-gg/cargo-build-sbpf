@@ -168,11 +168,15 @@ fn main() -> Result<ExitCode> {
     assert!(env::var_os("RUSTFLAGS").is_none());
     assert!(env::var_os("CARGO_ENCODED_RUSTFLAGS").is_none());
 
-    let (build_config, cargo_config) =
-        BuildConfig::load(arch, simd_0460, debug)?;
     let cargo = OsString::from("cargo");
     let linker_dir = setup::ensure()?;
     let project_flags = builtins::project_rustflags(&cargo, &cargo_args)?;
+    // The architecture and stack size can come from any Cargo config file,
+    // the target's rustflags variable, a forwarded `--config` or `RUSTFLAGS`.
+    let target_rustflags: Vec<String> =
+        project_flags.iter().chain(&extra_flags).cloned().collect();
+    let (build_config, has_arch) =
+        BuildConfig::load(arch, simd_0460, debug, &target_rustflags)?;
     // The toolchain owns the compiler builtins: it builds and caches them
     // itself and passes the artifact to the linker. They are deliberately not
     // in the application's Cargo dependency graph.
@@ -234,7 +238,7 @@ fn main() -> Result<ExitCode> {
         // The wrapper refreshes the deploy directory after Cargo succeeds.
         rustflags.extend(["-C".into(), "link-arg=--deploy=false".into()]);
     }
-    if !cargo_config.as_ref().is_some_and(|config| config.has_arch) {
+    if !has_arch {
         rustflags.extend(["-C".into(), format!("link-arg=--arch={arch}")]);
     }
     if let Some(path) = dump {
@@ -243,8 +247,8 @@ fn main() -> Result<ExitCode> {
     if debug {
         rustflags.extend(["-C".into(), "link-arg=--btf".into()]);
     }
-    if let Some(config) = cargo_config {
-        eprintln!("using Cargo config at {}", config.path.display());
+    if let Some(path) = cargo_config2::Walk::new(&env::current_dir()?).next() {
+        eprintln!("using Cargo config at {}", path.display());
     }
 
     let mut command = Command::new(&cargo);
