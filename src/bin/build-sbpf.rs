@@ -16,7 +16,11 @@ use toml_edit::Array;
 
 mod build;
 
-use build::{builtins, config::BuildConfig, setup};
+use build::{
+    builtins,
+    config::{forwarded_profile, BuildConfig},
+    setup,
+};
 
 const SOLANA_COMPILER_BUILTINS_SYMBOLS: &str = concat!(
     "__multi3,__udivti3,__umodti3,",
@@ -245,7 +249,8 @@ fn main() -> Result<ExitCode> {
     }
     command.env("PATH", env::join_paths(paths)?);
     command.arg("+nightly").arg("build");
-    if !debug {
+    let profile = forwarded_profile(&cargo_args);
+    if !debug && profile.is_none() {
         command.arg("--release");
     }
     command
@@ -261,7 +266,10 @@ fn main() -> Result<ExitCode> {
             rustflags.into_iter().collect::<Array>()
         ))
         .arg("--config")
-        .arg(build_config.lto_config());
+        .arg(match &profile {
+            Some(profile) => format!("profile.{profile}.lto=\"off\""),
+            None => build_config.lto_config(),
+        });
     command.args(&cargo_args);
     if verbose {
         command.arg("--verbose");
