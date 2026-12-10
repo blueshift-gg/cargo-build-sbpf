@@ -1,4 +1,4 @@
-use std::{env, fs, path::PathBuf};
+use std::{env, ffi::OsString, fs, path::PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use cargo_build_sbpf::SbpfArch;
@@ -147,6 +147,27 @@ impl BuildConfig {
     }
 }
 
+/// The profile a `--release`, `-r` or `--profile` forwarded to `cargo build`
+/// selects. With one of those, the build doesn't add `--release` itself, since
+/// Cargo rejects it twice or next to `--profile`.
+pub(crate) fn forwarded_profile(cargo_args: &[OsString]) -> Option<String> {
+    let mut profile = None;
+    let mut args = cargo_args.iter().filter_map(|arg| arg.to_str());
+    while let Some(arg) = args.next() {
+        match arg {
+            "--" => break,
+            "--release" | "-r" => profile = Some("release".to_string()),
+            "--profile" => profile = args.next().map(str::to_string),
+            _ => {
+                if let Some(name) = arg.strip_prefix("--profile=") {
+                    profile = Some(name.to_string());
+                }
+            }
+        }
+    }
+    profile
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,6 +202,23 @@ mod tests {
         ] {
             assert_eq!(build.lto_config(), "profile.dev.lto=\"off\"");
         }
+    }
+
+    #[test]
+    fn reads_the_forwarded_profile() {
+        let profile = |args: &[&str]| {
+            forwarded_profile(
+                &args.iter().map(OsString::from).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(profile(&["-p", "program"]), None);
+        assert_eq!(profile(&["--release"]).as_deref(), Some("release"));
+        assert_eq!(profile(&["-r"]).as_deref(), Some("release"));
+        assert_eq!(
+            profile(&["--profile", "release-small"]).as_deref(),
+            Some("release-small")
+        );
+        assert_eq!(profile(&["--profile=dev"]).as_deref(), Some("dev"));
     }
 
     #[test]

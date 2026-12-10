@@ -43,7 +43,7 @@ use serde::Deserialize;
 
 use cargo_build_sbpf::SbpfArch;
 
-use super::config::BuildConfig;
+use super::config::{forwarded_profile, BuildConfig};
 
 const CRATE: &str = "solana-compiler-builtins";
 
@@ -251,7 +251,7 @@ fn std_profile(
 ) -> Result<Profile> {
     let mut command = Command::new(cargo);
     command.arg("+nightly").arg("build");
-    if !build_config.debug {
+    if !build_config.debug && forwarded_profile(cargo_args).is_none() {
         command.arg("--release");
     }
     let output = command
