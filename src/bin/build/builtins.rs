@@ -41,7 +41,7 @@ use anyhow::{bail, Context, Result};
 use cargo_metadata::{Message, MetadataCommand};
 use serde::Deserialize;
 
-use cargo_build_sbpf::SbpfArch;
+use cargo_build_sbpf::{cargo_config_args, SbpfArch};
 
 use super::config::{forwarded_profile, BuildConfig};
 
@@ -70,13 +70,13 @@ pub(crate) fn ensure(
     cargo: &OsStr,
     build_config: &BuildConfig,
     cargo_args: &[OsString],
+    project_flags: &[String],
 ) -> Result<PathBuf> {
     let root = cache_root()?;
     let package = generate_package(&root)?;
 
     let profile = std_profile(cargo, build_config, cargo_args)?;
-    let project = project_rustflags(cargo, cargo_args)?;
-    let rustflags = rustflags(build_config, &profile, &project);
+    let rustflags = rustflags(build_config, &profile, project_flags);
     let (version, identity) = resolve_identity(cargo, &package, cargo_args)?;
     let key = cache_key(&rustflags, &version, &identity)?;
 
@@ -174,7 +174,7 @@ fn resolve_identity(
         .cargo_path(cargo)
         .env("RUSTUP_TOOLCHAIN", "nightly")
         .manifest_path(package.join("Cargo.toml"))
-        .other_options(config_args(cargo_args))
+        .other_options(cargo_config_args(cargo_args))
         .exec()
         .with_context(|| format!("failed to resolve {CRATE}"))?;
     let package = metadata
@@ -184,31 +184,6 @@ fn resolve_identity(
         .with_context(|| format!("{CRATE} is not in the dependency graph"))?;
     let version = package.version.to_string();
     Ok((version, package.id.repr))
-}
-
-/// The arguments forwarded to `cargo build` that are Cargo configuration:
-/// `--config` and offline mode. `--frozen` also demands an up-to-date
-/// lockfile, which the generated package lacks on a first run, so only its
-/// offline half applies.
-///
-/// Resolving the builtins and reading the project's rustflags take these, so
-/// both see the configuration the program's own build does. The builtins
-/// build does not: a forwarded `--config` can also set profile options that
-/// would change the artifact without changing its cache key.
-fn config_args(cargo_args: &[OsString]) -> Vec<String> {
-    let mut resolve = Vec::new();
-    let mut args = cargo_args.iter().filter_map(|arg| arg.to_str());
-    while let Some(arg) = args.next() {
-        match arg {
-            "--offline" | "--frozen" => resolve.push("--offline".to_string()),
-            "--config" => resolve.extend(
-                args.next().map(|config| format!("--config={config}")),
-            ),
-            _ if arg.starts_with("--config=") => resolve.push(arg.to_string()),
-            _ => {}
-        }
-    }
-    resolve
 }
 
 /// The profile settings Cargo gives the standard library's `compiler_builtins`
@@ -290,7 +265,7 @@ fn parse_std_profile(unit_graph: &[u8]) -> Result<Profile> {
 /// gets them: from Cargo config, `CARGO_TARGET_BPFEL_UNKNOWN_NONE_RUSTFLAGS`
 /// and forwarded `--config`. Under `-Zbuild-std` they reach Rust's own
 /// `compiler_builtins` too. `RUSTFLAGS` is rejected before this runs.
-fn project_rustflags(
+pub(crate) fn project_rustflags(
     cargo: &OsStr,
     cargo_args: &[OsString],
 ) -> Result<Vec<String>> {
@@ -298,7 +273,7 @@ fn project_rustflags(
     let output = Command::new(cargo)
         .args(["+nightly", "-Z", "unstable-options", "config", "get"])
         .args(["--format", "json-value"])
-        .args(config_args(cargo_args))
+        .args(cargo_config_args(cargo_args))
         .arg(KEY)
         .output()
         .context("failed to read the project's rustflags")?;
@@ -535,7 +510,7 @@ mod tests {
         ]
         .map(OsString::from);
         assert_eq!(
-            config_args(&args),
+            cargo_config_args(&args),
             [
                 "--offline",
                 "--offline",

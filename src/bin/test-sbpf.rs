@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use cargo_build_sbpf::BuildOptions;
+use cargo_build_sbpf::{deploy_dir, BuildOptions};
 use clap::Parser;
 
 #[derive(Parser)]
@@ -33,8 +33,10 @@ fn main() -> Result<ExitCode> {
     }
 
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let mut test = Command::new(cargo);
-    test.arg("test").args(host_test_args(&options.cargo_args));
+    let mut test = Command::new(&cargo);
+    test.arg("test")
+        .args(host_test_args(&options.cargo_args))
+        .env("SBF_OUT_DIR", deploy_dir(&cargo, &options.cargo_args)?);
     if options.verbose {
         test.arg("--verbose");
     }

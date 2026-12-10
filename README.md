@@ -35,6 +35,10 @@ Both commands accept the same options and use the same SBPF build
 configuration. `cargo test-sbpf` runs `cargo test` after a successful SBPF
 build, using the selected packages and features and Cargo's default test profile.
 
+Programs go to `deploy` in Cargo's target directory (`target/deploy` by
+default). `cargo test-sbpf` sets `SBF_OUT_DIR` to that directory so host
+tests can load the compiled programs.
+
 ## Setup
 
 Minimum requirement to build a Solana program

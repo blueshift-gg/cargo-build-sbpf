@@ -8,9 +8,10 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use cargo_build_sbpf::{BuildOptions, SbpfArch};
+use cargo_build_sbpf::{deploy_dir, BuildOptions, SbpfArch};
 use cargo_metadata::{
-    camino::Utf8PathBuf, Message, MetadataCommand, TargetKind,
+    camino::{Utf8Path, Utf8PathBuf},
+    Message, TargetKind,
 };
 use clap::Parser;
 use toml_edit::Array;
@@ -171,11 +172,12 @@ fn main() -> Result<ExitCode> {
         BuildConfig::load(arch, simd_0460, debug)?;
     let cargo = OsString::from("cargo");
     let linker_dir = setup::ensure()?;
+    let project_flags = builtins::project_rustflags(&cargo, &cargo_args)?;
     // The toolchain owns the compiler builtins: it builds and caches them
     // itself and passes the artifact to the linker. They are deliberately not
     // in the application's Cargo dependency graph.
     let compiler_builtins =
-        builtins::ensure(&cargo, &build_config, &cargo_args)?;
+        builtins::ensure(&cargo, &build_config, &cargo_args, &project_flags)?;
     let [pre_link_flag, pre_link_arg] =
         builtins::pre_link_args(&compiler_builtins);
 
@@ -225,6 +227,13 @@ fn main() -> Result<ExitCode> {
         "-A",
         "explicit_builtin_cfgs_in_flags",
     );
+    if !project_flags.iter().chain(&extra_flags).any(|flag| {
+        let flag = flag.strip_prefix("-C").unwrap_or(flag).trim_start();
+        flag == "link-arg=--deploy" || flag.starts_with("link-arg=--deploy=")
+    }) {
+        // The wrapper refreshes the deploy directory after Cargo succeeds.
+        rustflags.extend(["-C".into(), "link-arg=--deploy=false".into()]);
+    }
     if !cargo_config.as_ref().is_some_and(|config| config.has_arch) {
         rustflags.extend(["-C".into(), format!("link-arg=--arch={arch}")]);
     }
@@ -270,8 +279,8 @@ fn main() -> Result<ExitCode> {
     if verbose {
         command.arg("--verbose");
     }
-    // Cargo's reports of the programs it built or reused are how
-    // `target/deploy` is refreshed afterwards. Cargo takes only one
+    // Cargo's reports of the programs it built or reused are how the deploy
+    // directory is refreshed afterwards. Cargo takes only one
     // `--message-format`, so one passed through wins, and its output is
     // echoed.
     if !message_format {
@@ -324,15 +333,14 @@ fn main() -> Result<ExitCode> {
                     artifact
                         .filenames
                         .into_iter()
-                        .filter(|file| file.extension() == Some("so"))
-                        .map(|so| (artifact.manifest_path.clone(), so)),
+                        .filter(|file| file.extension() == Some("so")),
                 );
             }
         }
     }
     let status = child.wait()?;
     if status.success() {
-        refresh_deploy(&cargo, &programs)?;
+        refresh_deploy(&deploy_dir(&cargo, &cargo_args)?, &programs)?;
     }
     Ok(ExitCode::from(status.code().unwrap_or(1).try_into().unwrap_or(1)))
 }
@@ -352,30 +360,12 @@ fn dump_rustflags(dir: &Path) -> Result<[String; 4]> {
     ])
 }
 
-/// Copies each program Cargo just built or reused to
-/// `<workspace>/target/deploy/<name>.so`, the file sbpf-linker writes when it
-/// links. Cargo reuses a build without linking when its configuration was
-/// built before, so without this, switching back to, say, the other `--arch`
-/// leaves `target/deploy` with whatever was linked last.
-fn refresh_deploy(
-    cargo: &OsStr,
-    programs: &[(Utf8PathBuf, Utf8PathBuf)],
-) -> Result<()> {
-    for (manifest, so) in programs {
-        let workspace = MetadataCommand::new()
-            .cargo_path(cargo)
-            .env("RUSTUP_TOOLCHAIN", "nightly")
-            .manifest_path(manifest)
-            .no_deps()
-            .exec()
-            .with_context(|| {
-                format!("failed to locate the workspace of {manifest}")
-            })?
-            .workspace_root;
-        let deploy = workspace.join("target/deploy");
+/// Copies fresh and cached artifacts so `deploy` matches the current build.
+fn refresh_deploy(deploy: &Utf8Path, programs: &[Utf8PathBuf]) -> Result<()> {
+    for so in programs {
         let name = so.file_name().context("program without a file name")?;
         let name = name.strip_prefix("lib").unwrap_or(name);
-        fs::create_dir_all(&deploy)
+        fs::create_dir_all(deploy)
             .and_then(|()| fs::copy(so, deploy.join(name)))
             .with_context(|| format!("failed to copy {so} to {deploy}"))?;
     }
