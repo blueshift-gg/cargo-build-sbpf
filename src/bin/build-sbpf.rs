@@ -3,6 +3,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{BufRead as _, BufReader},
+    path::Path,
     process::{Command, ExitCode, Stdio},
 };
 
@@ -228,12 +229,7 @@ fn main() -> Result<ExitCode> {
         rustflags.extend(["-C".into(), format!("link-arg=--arch={arch}")]);
     }
     if let Some(path) = dump {
-        rustflags.extend([
-            "-C".into(),
-            format!("link-arg=--dump-module={}", path.display()),
-            "-C".into(),
-            format!("link-arg=--dump-cfg-dir={}", path.display()),
-        ]);
+        rustflags.extend(dump_rustflags(&path)?);
     }
     if debug {
         rustflags.extend(["-C".into(), "link-arg=--btf".into()]);
@@ -341,6 +337,21 @@ fn main() -> Result<ExitCode> {
     Ok(ExitCode::from(status.code().unwrap_or(1).try_into().unwrap_or(1)))
 }
 
+/// The linker flags for `--dump`. The linker runs in the directory Cargo
+/// runs rustc in, the workspace root, so a relative directory is resolved
+/// against the directory the command was run from first.
+fn dump_rustflags(dir: &Path) -> Result<[String; 4]> {
+    let dir = std::path::absolute(dir).with_context(|| {
+        format!("invalid --dump directory {}", dir.display())
+    })?;
+    Ok([
+        "-C".into(),
+        format!("link-arg=--dump-module={}", dir.display()),
+        "-C".into(),
+        format!("link-arg=--dump-cfg-dir={}", dir.display()),
+    ])
+}
+
 /// Copies each program Cargo just built or reused to
 /// `<workspace>/target/deploy/<name>.so`, the file sbpf-linker writes when it
 /// links. Cargo reuses a build without linking when its configuration was
@@ -374,6 +385,20 @@ fn refresh_deploy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dump_directory_is_relative_to_the_current_directory() {
+        let expected = env::current_dir().unwrap().join("dumps");
+        let flags = dump_rustflags(Path::new("dumps")).unwrap();
+        assert_eq!(
+            flags[1],
+            format!("link-arg=--dump-module={}", expected.display())
+        );
+        assert_eq!(
+            flags[3],
+            format!("link-arg=--dump-cfg-dir={}", expected.display())
+        );
+    }
 
     #[test]
     fn message_format_must_report_artifacts() {
