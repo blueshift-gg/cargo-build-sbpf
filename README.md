@@ -37,7 +37,8 @@ build, using the selected packages and features and Cargo's default test profile
 
 Programs go to `deploy` in Cargo's target directory (`target/deploy` by
 default). `cargo test-sbpf` sets `SBF_OUT_DIR` to that directory so host
-tests can load the compiled programs.
+tests can load the compiled programs. It also enables any `test-sbf` and
+`test-bpf` features declared by the packages under test.
 
 ## Setup
 
