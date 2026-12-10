@@ -1,11 +1,12 @@
 use std::{
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     process::{Command, ExitCode, ExitStatus},
 };
 
 use anyhow::{Context, Result};
-use cargo_build_sbpf::BuildOptions;
+use cargo_build_sbpf::{deploy_dir, metadata_command, BuildOptions};
+use cargo_metadata::Package;
 use clap::Parser;
 
 #[derive(Parser)]
@@ -33,12 +34,85 @@ fn main() -> Result<ExitCode> {
     }
 
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let mut test = Command::new(cargo);
-    test.arg("test").args(host_test_args(&options.cargo_args));
+    let host_args = host_test_args(&options.cargo_args);
+    let mut test = Command::new(&cargo);
+    test.arg("test")
+        .args(&host_args)
+        .args(test_sbf_features(&cargo, &host_args)?)
+        .env("SBF_OUT_DIR", deploy_dir(&cargo, &options.cargo_args)?);
     if options.verbose {
         test.arg("--verbose");
     }
     Ok(child_exit(test.status().context("failed to run cargo test")?))
+}
+
+/// Enable the test features declared by the packages Cargo will test.
+fn test_sbf_features(
+    cargo: &OsStr,
+    host_args: &[OsString],
+) -> Result<Vec<OsString>> {
+    let mut workspace = false;
+    let mut packages = Vec::new();
+    let mut excluded = Vec::new();
+    let mut args = host_args.iter().filter_map(|arg| arg.to_str());
+    while let Some(arg) = args.next() {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(name, value)| (name, Some(value)));
+        match flag {
+            "--workspace" | "--all" => workspace = true,
+            "--package" | "-p" => {
+                packages.extend(inline.or_else(|| args.next()))
+            }
+            "--exclude" => excluded.extend(inline.or_else(|| args.next())),
+            "--config" | "--manifest-path" | "--target-dir" | "--features"
+            | "--jobs" | "--color" | "-F" | "-j" | "-m"
+                if inline.is_none() =>
+            {
+                args.next();
+            }
+            _ if arg.starts_with("-p") => {
+                packages.push(arg[2..].trim_start_matches('='));
+            }
+            _ => {}
+        }
+    }
+
+    let metadata = metadata_command(cargo, host_args)
+        .exec()
+        .context("failed to read package metadata")?;
+    // A package spec may carry a version, as in `name@1.0.0`.
+    let named = |package: &Package, specs: &[&str]| {
+        specs
+            .iter()
+            .any(|spec| spec.split('@').next() == Some(package.name.as_str()))
+    };
+    let selected = if workspace {
+        metadata
+            .workspace_packages()
+            .into_iter()
+            .filter(|package| !named(package, &excluded))
+            .collect()
+    } else if !packages.is_empty() {
+        metadata
+            .workspace_packages()
+            .into_iter()
+            .filter(|package| named(package, &packages))
+            .collect()
+    } else {
+        metadata.workspace_default_packages()
+    };
+
+    let mut features = Vec::new();
+    for package in selected {
+        for feature in ["test-sbf", "test-bpf"] {
+            if package.features.contains_key(feature) {
+                features.push("--features".into());
+                features.push(format!("{}/{feature}", package.name).into());
+            }
+        }
+    }
+    Ok(features)
 }
 
 /// Pass package, feature, and Cargo context options to the host test build.
