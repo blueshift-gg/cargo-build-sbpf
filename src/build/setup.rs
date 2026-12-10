@@ -1,13 +1,11 @@
 use std::{
     env,
-    io::{self, IsTerminal as _},
     path::{Path, PathBuf},
     process::Command,
 };
 
 use anyhow::{bail, Context, Result};
 use cargo_metadata::semver::{Version, VersionReq};
-use dialoguer::Confirm;
 use rustc_version::VersionMeta;
 
 const MINIMUM_NIGHTLY_VERSION: (u64, u64, u64) = (1, 100, 0);
@@ -17,38 +15,11 @@ const MINIMUM_LLVM_VERSION: u64 = 23;
 /// `setup` installs the newest release that matches.
 const SBPF_LINKER: &str = "^0.2.8";
 
-/// Checks the toolchain before a build and returns the directory holding
-/// sbpf-linker.
-///
-/// Installing is `setup`'s job. A person at a terminal can have it run right
-/// away; anything else, such as CI or an AI agent, gets the command to run as
-/// its own step.
-pub(crate) fn ensure() -> Result<PathBuf> {
-    let problem = match check() {
-        Ok(linker_dir) => return Ok(linker_dir),
-        Err(problem) => problem,
-    };
-    if !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
-        bail!("{problem}\nRun `cargo build-sbpf setup`.");
-    }
-
-    eprintln!("{problem}");
-    if !Confirm::new()
-        .with_prompt("Run `cargo build-sbpf setup` now?")
-        .default(true)
-        .interact()
-        .context("failed to request permission")?
-    {
-        bail!("Run `cargo build-sbpf setup` before building.");
-    }
-    setup()?;
-    check().map_err(anyhow::Error::msg)
-}
-
 /// Installs or updates what this version of cargo-build-sbpf needs. Running it
 /// is the consent, so it does not ask.
-pub(crate) fn setup() -> Result<()> {
-    match nightly() {
+pub fn setup() -> Result<()> {
+    let working_dir = env::current_dir()?;
+    match nightly(&working_dir) {
         None => run(Command::new("rustup").args([
             "toolchain",
             "install",
@@ -61,12 +32,12 @@ pub(crate) fn setup() -> Result<()> {
     }
 
     let requirement = sbpf_linker_requirement();
-    if compatible_linker(&requirement).is_none() {
-        let cargo_binstall = match find("cargo-binstall") {
+    if compatible_linker(&requirement, &working_dir).is_none() {
+        let cargo_binstall = match find("cargo-binstall", &working_dir) {
             Some(cargo_binstall) => cargo_binstall,
             None => {
                 install_cargo_binstall()?;
-                find("cargo-binstall").context(
+                find("cargo-binstall", &working_dir).context(
                     "cargo-binstall was installed but could not be located",
                 )?
             }
@@ -78,7 +49,7 @@ pub(crate) fn setup() -> Result<()> {
         ]))?;
     }
 
-    check().map_err(anyhow::Error::msg)?;
+    check(&working_dir).map_err(anyhow::Error::msg)?;
     eprintln!("setup complete: nightly and sbpf-linker are up to date");
     Ok(())
 }
@@ -88,9 +59,11 @@ pub(crate) fn setup() -> Result<()> {
 pub(crate) fn print_versions() {
     println!("cargo-build-sbpf {}", env!("CARGO_PKG_VERSION"));
 
+    let working_dir =
+        env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let requirement = sbpf_linker_requirement();
-    let output = compatible_linker(&requirement)
-        .or_else(|| find("sbpf-linker"))
+    let output = compatible_linker(&requirement, &working_dir)
+        .or_else(|| find("sbpf-linker", &working_dir))
         .and_then(|linker| Command::new(linker).arg("--version").output().ok())
         .filter(|output| output.status.success());
     match output {
@@ -107,23 +80,23 @@ pub(crate) fn print_versions() {
         None => println!("sbpf-linker not found"),
     }
 
-    let mut command = Command::new("rustup");
-    command.args(["run", "nightly", "rustc"]);
-    match VersionMeta::for_command(command) {
-        Ok(metadata) => match metadata.llvm_version {
+    match nightly(&working_dir) {
+        Some(metadata) => match metadata.llvm_version {
             Some(llvm) => {
                 println!("{} (LLVM {llvm})", metadata.short_version_string)
             }
             None => println!("{}", metadata.short_version_string),
         },
-        Err(_) => println!("nightly toolchain not found"),
+        None => println!("nightly toolchain not found"),
     }
 }
 
 /// Everything a build needs, without changing anything. On success, the
 /// directory holding sbpf-linker; otherwise, what is missing or too old.
-fn check() -> std::result::Result<PathBuf, String> {
-    match nightly() {
+pub(crate) fn check(
+    working_dir: &Path,
+) -> std::result::Result<PathBuf, String> {
+    match nightly(working_dir) {
         None => return Err("The nightly toolchain is not installed.".into()),
         Some(metadata) if !nightly_is_new_enough(&metadata) => {
             let (major, minor, patch) = MINIMUM_NIGHTLY_VERSION;
@@ -139,7 +112,7 @@ fn check() -> std::result::Result<PathBuf, String> {
     }
 
     let requirement = sbpf_linker_requirement();
-    let linkers = installed_linkers();
+    let linkers = installed_linkers(working_dir);
     if let Some(linker) =
         select_compatible_linker(linkers.iter().cloned(), &requirement)
     {
@@ -167,9 +140,9 @@ fn check() -> std::result::Result<PathBuf, String> {
     ))
 }
 
-fn nightly() -> Option<VersionMeta> {
+fn nightly(working_dir: &Path) -> Option<VersionMeta> {
     let mut command = Command::new("rustup");
-    command.args(["run", "nightly", "rustc"]);
+    command.current_dir(working_dir).args(["run", "nightly", "rustc"]);
     VersionMeta::for_command(command).ok()
 }
 
@@ -192,16 +165,15 @@ fn sbpf_linker_requirement() -> VersionReq {
 /// Every `name` on `PATH`, plus `$CARGO_HOME/bin/name` when it is not
 /// already present. Installers fill Cargo's bin directory, but a shell started
 /// earlier may not have it on `PATH` yet.
-fn find_all(name: &str) -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = which::which_all(name)
-        .map(|paths| paths.collect())
-        .unwrap_or_default();
-    if let (Ok(cargo_home), Ok(current_dir)) =
-        (home::cargo_home(), env::current_dir())
-    {
+fn find_all(name: &str, working_dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> =
+        which::which_in_all(name, env::var_os("PATH"), working_dir)
+            .map(|paths| paths.collect())
+            .unwrap_or_default();
+    if let Ok(cargo_home) = home::cargo_home_with_cwd(working_dir) {
         let bin = cargo_home.join("bin");
         if let Ok(path) =
-            which::which_in(name, Some(bin.as_os_str()), current_dir)
+            which::which_in(name, Some(bin.as_os_str()), working_dir)
         {
             if !found.contains(&path) {
                 found.push(path);
@@ -211,12 +183,12 @@ fn find_all(name: &str) -> Vec<PathBuf> {
     found
 }
 
-fn find(name: &str) -> Option<PathBuf> {
-    find_all(name).into_iter().next()
+fn find(name: &str, working_dir: &Path) -> Option<PathBuf> {
+    find_all(name, working_dir).into_iter().next()
 }
 
-fn installed_linkers() -> Vec<(PathBuf, Option<Version>)> {
-    find_all("sbpf-linker")
+fn installed_linkers(working_dir: &Path) -> Vec<(PathBuf, Option<Version>)> {
+    find_all("sbpf-linker", working_dir)
         .into_iter()
         .map(|linker| {
             let linker_version = version(&linker);
@@ -236,8 +208,11 @@ fn select_compatible_linker(
     })
 }
 
-fn compatible_linker(requirement: &VersionReq) -> Option<PathBuf> {
-    select_compatible_linker(installed_linkers(), requirement)
+fn compatible_linker(
+    requirement: &VersionReq,
+    working_dir: &Path,
+) -> Option<PathBuf> {
+    select_compatible_linker(installed_linkers(working_dir), requirement)
 }
 
 /// The version `sbpf-linker --version` reports.
@@ -272,6 +247,8 @@ fn install_cargo_binstall() -> Result<()> {
         ]))?;
     }
     let status = Command::new("rustup")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTFLAGS")
         .args([
             "run",
             "stable",
@@ -296,8 +273,11 @@ fn run(command: &mut Command) -> Result<()> {
         .collect::<Vec<_>>()
         .join(" ");
     eprintln!("running: {shown}");
-    let status =
-        command.status().with_context(|| format!("failed to run {shown}"))?;
+    let status = command
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTFLAGS")
+        .status()
+        .with_context(|| format!("failed to run {shown}"))?;
     if !status.success() {
         bail!("{shown} failed with status {status}");
     }

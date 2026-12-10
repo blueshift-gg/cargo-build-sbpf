@@ -1,6 +1,6 @@
 use std::{
     ffi::{OsStr, OsString},
-    path,
+    path::{self, Path},
 };
 
 use anyhow::{Context, Result};
@@ -13,12 +13,25 @@ pub fn deploy_dir(
     cargo: &OsStr,
     cargo_args: &[OsString],
 ) -> Result<Utf8PathBuf> {
+    deploy_dir_at(Path::new("."), cargo, cargo_args)
+}
+
+pub(crate) fn deploy_dir_at(
+    working_dir: &Path,
+    cargo: &OsStr,
+    cargo_args: &[OsString],
+) -> Result<Utf8PathBuf> {
     if let Some(dir) = cargo_arg_values(cargo_args, "--target-dir").next() {
-        let dir = Utf8PathBuf::try_from(path::absolute(dir)?)?;
+        let dir =
+            Utf8PathBuf::try_from(path::absolute(working_dir.join(dir))?)?;
         return Ok(dir.join("deploy"));
     }
     let mut metadata = metadata_command(cargo, cargo_args);
-    metadata.env("RUSTUP_TOOLCHAIN", "nightly");
+    metadata
+        .current_dir(working_dir)
+        .env("RUSTUP_TOOLCHAIN", "nightly")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTFLAGS");
     let target = metadata
         .exec()
         .context("failed to locate Cargo's target directory")?
