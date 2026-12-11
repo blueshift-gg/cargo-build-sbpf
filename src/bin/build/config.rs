@@ -1,4 +1,4 @@
-use std::{env, ffi::OsString, fs, path::PathBuf};
+use std::ffi::OsString;
 
 use anyhow::{anyhow, bail, Context, Result};
 use cargo_build_sbpf::SbpfArch;
@@ -8,11 +8,6 @@ pub(crate) struct BuildConfig {
     pub(crate) arch: SbpfArch,
     pub(crate) simd_0460: bool,
     pub(crate) debug: bool,
-}
-
-pub(crate) struct CargoConfig {
-    pub(crate) path: PathBuf,
-    pub(crate) has_arch: bool,
 }
 
 fn check_conflict<T: Copy + Eq>(
@@ -30,40 +25,20 @@ fn check_conflict<T: Copy + Eq>(
 }
 
 impl BuildConfig {
+    /// Reads the SBPF architecture and stack size from the target rustflags
+    /// the program's build gets: every Cargo config file, the
+    /// `CARGO_TARGET_BPFEL_UNKNOWN_NONE_RUSTFLAGS` and forwarded `--config`,
+    /// then `RUSTFLAGS`. Also reports whether they set the architecture, in
+    /// which case the build must not pass a second `--arch` to the linker.
     pub(crate) fn load(
         cli_arch: Option<SbpfArch>,
         simd_0460: bool,
         debug: bool,
-    ) -> Result<(Self, Option<CargoConfig>)> {
-        let current_dir = env::current_dir()?;
-        let Some(path) = cargo_config2::Walk::new(&current_dir).next() else {
-            return Ok((
-                Self { arch: cli_arch.unwrap_or_default(), simd_0460, debug },
-                None,
-            ));
-        };
-
-        let config = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        let cargo_config: cargo_config2::de::Config =
-            toml_edit::de::from_str(&config).with_context(|| {
-                format!("invalid Cargo config in {}", path.display())
-            })?;
-        let rustflags = cargo_config
-            .target
-            .get("bpfel-unknown-none")
-            .and_then(|target| target.rustflags.as_ref())
-            .map(|flags| {
-                flags
-                    .flags
-                    .iter()
-                    .map(|flag| flag.val.clone())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        rustflags: &[String],
+    ) -> Result<(Self, bool)> {
         let mut configured_arch = None;
         let mut configured_stack_size = None;
-        for flag in &rustflags {
+        for flag in rustflags {
             let flag = flag.strip_prefix("-C").unwrap_or(flag).trim_start();
 
             if let Some(value) = flag.strip_prefix("link-arg=--arch=") {
@@ -71,8 +46,7 @@ impl BuildConfig {
                     "v0" => SbpfArch::V0,
                     "v3" => SbpfArch::V3,
                     _ => bail!(
-                        "unsupported SBPF architecture `{value}` in {}",
-                        path.display()
+                        "unsupported SBPF architecture `{value}` in the target rustflags"
                     ),
                 };
                 check_conflict(&mut configured_arch, arch).map_err(|_| {
@@ -89,10 +63,7 @@ impl BuildConfig {
                 });
             if let Some(value) = stack_size {
                 let value = value.parse::<u64>().with_context(|| {
-                    format!(
-                        "invalid BPF stack size `{value}` in {}",
-                        path.display()
-                    )
+                    format!("invalid BPF stack size `{value}` in the target rustflags")
                 })?;
                 check_conflict(&mut configured_stack_size, value).map_err(
                     |_| anyhow!("Cargo config contains conflicting BPF stack sizes"),
@@ -122,15 +93,11 @@ impl BuildConfig {
             configured_stack_size.filter(|&size| size != expected)
         {
             eprintln!(
-                "warning: Cargo config at {} sets BPF stack size {configured}, but this build requires {expected}; overriding it. Update or remove the value to silence this warning.",
-                path.display()
+                "warning: the target rustflags set BPF stack size {configured}, but this build requires {expected}; overriding it. Update or remove the value to silence this warning."
             );
         }
 
-        Ok((
-            build_config,
-            Some(CargoConfig { path, has_arch: configured_arch.is_some() }),
-        ))
+        Ok((build_config, configured_arch.is_some()))
     }
 
     pub(crate) fn stack_size(self) -> u64 {
@@ -222,7 +189,11 @@ mod tests {
     }
 
     #[test]
-    fn loads_string_rustflags_and_rejects_conflicts() {
+    fn reads_the_target_rustflags_of_every_config() {
+        use std::{env, ffi::OsStr, fs};
+
+        use crate::build::builtins::project_rustflags;
+
         let root = env::temp_dir().join(format!(
             "cargo-build-sbpf-config-test-{}-{}",
             std::process::id(),
@@ -232,7 +203,9 @@ mod tests {
                 .as_nanos()
         ));
         let project = root.join("project");
+        let member = project.join("member");
         fs::create_dir_all(project.join(".cargo")).unwrap();
+        fs::create_dir_all(member.join(".cargo")).unwrap();
         fs::write(
             project.join(".cargo/config.toml"),
             r#"[target.bpfel-unknown-none]
@@ -240,48 +213,56 @@ rustflags = "-C link-arg=--arch=v0 -C link-arg=--llvm-args=-bpf-stack-size=8192"
 "#,
         )
         .unwrap();
-
-        let original_dir = env::current_dir().unwrap();
-        env::set_current_dir(&project).unwrap();
-        let loaded = BuildConfig::load(None, false, false);
-        let conflict = BuildConfig::load(Some(SbpfArch::V3), false, false);
+        // A closer config that doesn't mention the target.
         fs::write(
-            project.join(".cargo/config.toml"),
-            r#"[target.bpfel-unknown-none]
-rustflags = "-C link-arg=--llvm-args=-bpf-stack-size=8192"
-"#,
+            member.join(".cargo/config.toml"),
+            "[net]
+retry = 3
+",
         )
         .unwrap();
-        let cli_only = BuildConfig::load(Some(SbpfArch::V0), false, false);
-        // Without a stack size there is nothing to do: the build supplies it.
-        fs::write(project.join(".cargo/config.toml"), "[net]\nretry = 3\n")
-            .unwrap();
-        let unrelated = BuildConfig::load(None, false, false);
-        // A different one is overridden, and the config is left alone.
-        let mismatched_config = r#"[target.bpfel-unknown-none]
-rustflags = ["-C", "link-arg=--llvm-args=-bpf-stack-size=8192"]
-"#;
-        fs::write(project.join(".cargo/config.toml"), mismatched_config)
-            .unwrap();
-        let mismatched = BuildConfig::load(Some(SbpfArch::V3), false, false);
-        let after =
-            fs::read_to_string(project.join(".cargo/config.toml")).unwrap();
+
+        let load = |cli_arch| {
+            let flags = project_rustflags(OsStr::new("cargo"), &[])?;
+            BuildConfig::load(cli_arch, false, false, &flags)
+        };
+        let original_dir = env::current_dir().unwrap();
+        env::set_current_dir(&project).unwrap();
+        let loaded = load(None);
+        let conflict = load(Some(SbpfArch::V3));
+        env::set_current_dir(&member).unwrap();
+        let from_member = load(None);
         env::set_current_dir(original_dir).unwrap();
         fs::remove_dir_all(root).unwrap();
 
-        let (loaded, cargo_config) = loaded.unwrap();
+        let (loaded, has_arch) = loaded.unwrap();
         assert_eq!(loaded.arch, SbpfArch::V0);
-        assert!(cargo_config.unwrap().has_arch);
+        assert!(has_arch);
         assert!(conflict
             .err()
             .unwrap()
             .to_string()
             .contains("architecture conflict"));
-        let (cli_only, cargo_config) = cli_only.unwrap();
+        let (from_member, has_arch) = from_member.unwrap();
+        assert_eq!(from_member.arch, SbpfArch::V0);
+        assert!(has_arch);
+        assert_eq!(from_member.stack_size(), 8192);
+    }
+
+    #[test]
+    fn overrides_a_mismatched_stack_size() {
+        let flags = ["-C", "link-arg=--llvm-args=-bpf-stack-size=8192"]
+            .map(str::to_string);
+        let (cli_only, has_arch) =
+            BuildConfig::load(Some(SbpfArch::V0), false, false, &flags)
+                .unwrap();
         assert_eq!(cli_only.arch, SbpfArch::V0);
-        assert!(!cargo_config.unwrap().has_arch);
-        assert!(!unrelated.unwrap().1.unwrap().has_arch);
-        assert_eq!(mismatched.unwrap().0.stack_size(), 4096);
-        assert_eq!(after, mismatched_config);
+        assert!(!has_arch);
+        let (mismatched, has_arch) =
+            BuildConfig::load(Some(SbpfArch::V3), false, false, &flags)
+                .unwrap();
+        assert_eq!(mismatched.stack_size(), 4096);
+        assert!(!has_arch);
+        assert!(!BuildConfig::load(None, false, false, &[]).unwrap().1);
     }
 }
