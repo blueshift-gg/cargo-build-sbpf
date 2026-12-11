@@ -1,0 +1,2 @@
+# Remove after updating to an sbpf-linker release with blueshift-gg/sbpf-linker#296.
+rodata-address-zero
