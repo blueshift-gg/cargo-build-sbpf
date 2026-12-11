@@ -256,6 +256,21 @@ fn version(linker: &Path) -> Option<Version> {
 }
 
 fn install_cargo_binstall() -> Result<()> {
+    // `rustup run` does not install a missing toolchain, and some setups have
+    // no `stable` one, e.g. the official `rust` images name theirs by version.
+    let stable_installed = Command::new("rustup")
+        .args(["run", "stable", "rustc", "--version"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !stable_installed {
+        run(Command::new("rustup").args([
+            "toolchain",
+            "install",
+            "stable",
+            "--profile",
+            "minimal",
+        ]))?;
+    }
     let status = Command::new("rustup")
         .args([
             "run",
