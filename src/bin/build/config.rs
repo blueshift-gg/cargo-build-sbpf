@@ -24,37 +24,62 @@ fn check_conflict<T: Copy + Eq>(
     }
 }
 
+fn codegen_flag(flag: &str) -> &str {
+    flag.strip_prefix("-C").unwrap_or(flag).trim_start()
+}
+
 impl BuildConfig {
+    pub(crate) fn resolve_arch<'a>(
+        cli_arch: Option<SbpfArch>,
+        rustflags: impl IntoIterator<Item = &'a String>,
+    ) -> Result<(SbpfArch, bool)> {
+        let mut configured_arch = None;
+        for flag in rustflags {
+            let Some(value) =
+                codegen_flag(flag).strip_prefix("link-arg=--arch=")
+            else {
+                continue;
+            };
+            let arch = match value {
+                "v0" => SbpfArch::V0,
+                "v3" => SbpfArch::V3,
+                _ => bail!(
+                    "unsupported SBPF architecture `{value}` in the target rustflags"
+                ),
+            };
+            check_conflict(&mut configured_arch, arch).map_err(|_| {
+                anyhow!("Cargo config contains conflicting SBPF architectures")
+            })?;
+        }
+
+        let mut arch = cli_arch;
+        if let Some(configured) = configured_arch {
+            check_conflict(&mut arch, configured).map_err(
+                |(requested, configured)| {
+                    anyhow!(
+                        "SBPF architecture conflict: --arch {} was requested, but Cargo config specifies {}",
+                        requested.as_str(),
+                        configured.as_str()
+                    )
+                },
+            )?;
+        }
+        Ok((arch.unwrap_or_default(), configured_arch.is_some()))
+    }
+
     /// Reads the SBPF architecture and stack size from the target rustflags
-    /// the program's build gets: every Cargo config file, the
-    /// `CARGO_TARGET_BPFEL_UNKNOWN_NONE_RUSTFLAGS` and forwarded `--config`,
-    /// then `RUSTFLAGS`. Also reports whether they set the architecture, in
-    /// which case the build must not pass a second `--arch` to the linker.
+    /// the program's build gets. Reports whether those flags set the
+    /// architecture so the build can avoid passing a second `--arch`.
     pub(crate) fn load(
         cli_arch: Option<SbpfArch>,
         simd_0460: bool,
         debug: bool,
         rustflags: &[String],
     ) -> Result<(Self, bool)> {
-        let mut configured_arch = None;
+        let (arch, has_arch) = Self::resolve_arch(cli_arch, rustflags)?;
         let mut configured_stack_size = None;
         for flag in rustflags {
-            let flag = flag.strip_prefix("-C").unwrap_or(flag).trim_start();
-
-            if let Some(value) = flag.strip_prefix("link-arg=--arch=") {
-                let arch = match value {
-                    "v0" => SbpfArch::V0,
-                    "v3" => SbpfArch::V3,
-                    _ => bail!(
-                        "unsupported SBPF architecture `{value}` in the target rustflags"
-                    ),
-                };
-                check_conflict(&mut configured_arch, arch).map_err(|_| {
-                    anyhow!(
-                        "Cargo config contains conflicting SBPF architectures"
-                    )
-                })?;
-            }
+            let flag = codegen_flag(flag);
 
             let stack_size = flag
                 .strip_prefix("link-arg=--llvm-args=-bpf-stack-size=")
@@ -71,33 +96,18 @@ impl BuildConfig {
             }
         }
 
-        let mut arch = cli_arch;
-        if let Some(configured) = configured_arch {
-            check_conflict(&mut arch, configured).map_err(
-                |(requested, configured)| {
-                    anyhow!(
-                        "SBPF architecture conflict: --arch {} was requested, but Cargo config specifies {}",
-                        requested.as_str(),
-                        configured.as_str()
-                    )
-                },
-            )?;
-        }
-        let arch = arch.unwrap_or_default();
         let build_config = Self { arch, simd_0460, debug };
 
-        // The SBPF rustflags, stack size included, come after the config's,
-        // so a different value here is overridden rather than used.
         let expected = build_config.stack_size();
         if let Some(configured) =
             configured_stack_size.filter(|&size| size != expected)
         {
             eprintln!(
-                "warning: the target rustflags set BPF stack size {configured}, but this build requires {expected}; overriding it. Update or remove the value to silence this warning."
+                "warning: the target rustflags specify a BPF stack size of {configured} bytes. This build expects {expected} bytes."
             );
         }
 
-        Ok((build_config, configured_arch.is_some()))
+        Ok((build_config, has_arch))
     }
 
     pub(crate) fn stack_size(self) -> u64 {
@@ -190,7 +200,7 @@ mod tests {
 
     #[test]
     fn reads_the_target_rustflags_of_every_config() {
-        use std::{env, ffi::OsStr, fs};
+        use std::{env, ffi::OsStr, fs, path::Path};
 
         use crate::build::builtins::project_rustflags;
 
@@ -222,17 +232,19 @@ retry = 3
         )
         .unwrap();
 
-        let load = |cli_arch| {
-            let flags = project_rustflags(OsStr::new("cargo"), &[])?;
+        let load = |dir: &Path, cli_arch| {
+            let flags = project_rustflags(
+                OsStr::new("cargo"),
+                dir,
+                &[],
+                cli_arch,
+                &[],
+            )?;
             BuildConfig::load(cli_arch, false, false, &flags)
         };
-        let original_dir = env::current_dir().unwrap();
-        env::set_current_dir(&project).unwrap();
-        let loaded = load(None);
-        let conflict = load(Some(SbpfArch::V3));
-        env::set_current_dir(&member).unwrap();
-        let from_member = load(None);
-        env::set_current_dir(original_dir).unwrap();
+        let loaded = load(&project, None);
+        let conflict = load(&project, Some(SbpfArch::V3));
+        let from_member = load(&member, None);
         fs::remove_dir_all(root).unwrap();
 
         let (loaded, has_arch) = loaded.unwrap();

@@ -79,6 +79,7 @@ version = "0.3.1"
 dependencies = [
  "anyhow",
  "cargo-config2",
+ "cargo-platform",
  "cargo_metadata",
  "clap",
  "dialoguer",

@@ -27,7 +27,7 @@
 //! structure for no reason.
 
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{hash_map::DefaultHasher, BTreeMap},
     env,
     ffi::{OsStr, OsString},
     fs,
@@ -41,7 +41,12 @@ use anyhow::{bail, Context, Result};
 use cargo_metadata::{Message, MetadataCommand};
 use serde::Deserialize;
 
-use cargo_build_sbpf::{cargo_config_args, SbpfArch};
+use cargo_build_sbpf::{cargo_arg_values, cargo_config_args, SbpfArch};
+use cargo_platform::{Cfg, CfgExpr};
+
+use crate::{
+    append_rustflags, target_cfg_rustflags, BPFEL_TARGET, TARGET_RUSTFLAGS,
+};
 
 use super::config::{forwarded_profile, BuildConfig};
 
@@ -261,46 +266,114 @@ fn parse_std_profile(unit_graph: &[u8]) -> Result<Profile> {
         .context("Cargo's unit graph has no standard `compiler_builtins`")
 }
 
-/// The project's rustflags for the target, merged the way the program's build
-/// gets them: from Cargo config, `CARGO_TARGET_BPFEL_UNKNOWN_NONE_RUSTFLAGS`
-/// and forwarded `--config`. Under `-Zbuild-std` they reach Rust's own
-/// `compiler_builtins` too. `RUSTFLAGS` is rejected before this runs.
+/// Reads Cargo's merged target rustflags in Cargo's order, with the exact
+/// target first and the matching cfg tables after it.
 pub(crate) fn project_rustflags(
     cargo: &OsStr,
+    current_dir: &Path,
     cargo_args: &[OsString],
+    cli_arch: Option<SbpfArch>,
+    extra_flags: &[String],
 ) -> Result<Vec<String>> {
-    const KEY: &str = "target.bpfel-unknown-none.rustflags";
+    let config_args = cargo_config_args(cargo_args);
     let output = Command::new(cargo)
+        .current_dir(current_dir)
         .args(["+nightly", "-Z", "unstable-options", "config", "get"])
         .args(["--format", "json-value"])
-        .args(cargo_config_args(cargo_args))
-        .arg(KEY)
+        .args(&config_args)
+        .arg("target")
         .output()
         .context("failed to read the project's rustflags")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        // Cargo reports a key nothing sets as an error.
         if stderr.contains("is not set") {
             return Ok(Vec::new());
         }
-        bail!(
-            "reading `{KEY}` failed with status {}:\n{}",
-            output.status,
-            stderr.trim()
-        );
+        bail!("reading Cargo's target config failed:\n{}", stderr.trim());
     }
-    // An array, or a string, which Cargo splits on whitespace.
-    Ok(
-        match serde_json::from_slice(&output.stdout)
-            .with_context(|| format!("failed to parse `{KEY}`"))?
+
+    let mut targets: BTreeMap<String, serde_json::Value> =
+        serde_json::from_slice(&output.stdout)
+            .context("failed to parse Cargo's target config")?;
+    let exact = match targets
+        .remove(BPFEL_TARGET)
+        .and_then(|target| target.get("rustflags").cloned())
+    {
+        Some(flags) => decode_rustflags(flags)?,
+        None => Vec::new(),
+    };
+    targets.retain(|key, target| {
+        key.starts_with("cfg(") && target.get("rustflags").is_some()
+    });
+    if targets.is_empty() {
+        return Ok(exact);
+    }
+
+    // The target CPU can change the cfgs Cargo sees. If a matching table
+    // selects a different architecture, check the selection with that CPU.
+    let mut arch =
+        BuildConfig::resolve_arch(cli_arch, exact.iter().chain(extra_flags))?
+            .0;
+    let mut previous_arch = None;
+    loop {
+        let mut command = Command::new(cargo);
+        command
+            .current_dir(current_dir)
+            .args(["+nightly", "rustc", "-Z", "unstable-options"])
+            .args(["--target", BPFEL_TARGET, "--print=cfg"])
+            .env_remove(TARGET_RUSTFLAGS);
+        if let Some(manifest) =
+            cargo_arg_values(cargo_args, "--manifest-path").next()
         {
-            serde_json::Value::String(flags) => {
-                flags.split_whitespace().map(str::to_string).collect()
+            command.arg("--manifest-path").arg(manifest);
+        }
+        append_rustflags(&mut command, &target_cfg_rustflags(arch));
+        command.args(&config_args);
+        append_rustflags(&mut command, extra_flags);
+        let output =
+            command.output().context("failed to query Cargo's target cfgs")?;
+        if !output.status.success() {
+            bail!(
+                "reading Cargo's target cfgs failed:\n{}",
+                String::from_utf8_lossy(&output.stderr).trim(),
+            );
+        }
+        let cfgs: Vec<Cfg> = std::str::from_utf8(&output.stdout)?
+            .lines()
+            .filter(|&cfg| cfg != "proc_macro")
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .context("failed to parse Cargo's target cfgs")?;
+        let mut flags = exact.clone();
+        for (key, target) in &targets {
+            if CfgExpr::matches_key(key, &cfgs) {
+                flags.extend(decode_rustflags(target["rustflags"].clone())?);
             }
-            flags => serde_json::from_value(flags)
-                .with_context(|| format!("unexpected `{KEY}`"))?,
-        },
-    )
+        }
+        let effective_arch = BuildConfig::resolve_arch(
+            cli_arch,
+            flags.iter().chain(extra_flags),
+        )?
+        .0;
+        if effective_arch == arch {
+            return Ok(flags);
+        }
+        if previous_arch == Some(effective_arch) {
+            bail!("SBPF architecture changes which Cargo target cfg sets it");
+        }
+        previous_arch = Some(arch);
+        arch = effective_arch;
+    }
+}
+
+fn decode_rustflags(flags: serde_json::Value) -> Result<Vec<String>> {
+    Ok(match flags {
+        serde_json::Value::String(flags) => {
+            flags.split_whitespace().map(str::to_owned).collect()
+        }
+        flags => serde_json::from_value(flags)
+            .context("invalid Cargo target rustflags")?,
+    })
 }
 
 /// The codegen settings the artifact is built with. The SBPF architecture and

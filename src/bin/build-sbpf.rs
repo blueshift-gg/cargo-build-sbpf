@@ -30,6 +30,7 @@ const SOLANA_COMPILER_BUILTINS_SYMBOLS: &str = concat!(
     "__floatundidf,__fixunsdfdi,__gedf2,__gtdf2",
 );
 
+const BPFEL_TARGET: &str = "bpfel-unknown-none";
 const TARGET_RUSTFLAGS: &str = "CARGO_TARGET_BPFEL_UNKNOWN_NONE_RUSTFLAGS";
 
 #[derive(Debug, Parser)]
@@ -92,8 +93,31 @@ fn append_rustflags(command: &mut Command, flags: &[String]) {
         let flags: Array = flags.iter().map(String::as_str).collect();
         command
             .arg("--config")
-            .arg(format!("target.bpfel-unknown-none.rustflags={flags}"));
+            .arg(format!("target.{BPFEL_TARGET}.rustflags={flags}"));
     }
+}
+
+/// Compiler options that affect Cargo's evaluation of target cfg predicates.
+fn target_cfg_rustflags(arch: SbpfArch) -> Vec<String> {
+    let cpu = match arch {
+        SbpfArch::V0 => "v2",
+        SbpfArch::V3 => "v4",
+    };
+    [
+        "-C",
+        "panic=abort",
+        "-C",
+        "relocation-model=static",
+        "-C",
+        &format!("target-cpu={cpu}"),
+        "--cfg=target_os=\"solana\"",
+        "--cfg=target_feature=\"static-syscalls\"",
+        "-A",
+        "explicit_builtin_cfgs_in_flags",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 /// Whether Cargo's message format was explicitly selected. Deploy refresh
@@ -170,7 +194,14 @@ fn main() -> Result<ExitCode> {
 
     let cargo = OsString::from("cargo");
     let linker_dir = setup::ensure()?;
-    let project_flags = builtins::project_rustflags(&cargo, &cargo_args)?;
+    let current_dir = env::current_dir()?;
+    let project_flags = builtins::project_rustflags(
+        &cargo,
+        &current_dir,
+        &cargo_args,
+        arch,
+        &extra_flags,
+    )?;
     // The architecture and stack size can come from any Cargo config file,
     // the target's rustflags variable, a forwarded `--config` or `RUSTFLAGS`.
     let target_rustflags: Vec<String> =
@@ -186,10 +217,7 @@ fn main() -> Result<ExitCode> {
         builtins::pre_link_args(&compiler_builtins);
 
     let stack_size = build_config.stack_size();
-    let (arch, cpu) = match build_config.arch {
-        SbpfArch::V0 => ("v0", "v2"),
-        SbpfArch::V3 => ("v3", "v4"),
-    };
+    let arch = build_config.arch.as_str();
 
     macro_rules! rustflags {
         ($($codegen_flag:expr),+; $($rustc_flag:expr),+ $(,)?) => {{
@@ -207,8 +235,6 @@ fn main() -> Result<ExitCode> {
 
     let mut rustflags = rustflags!(
         "linker=sbpf-linker",
-        "panic=abort",
-        "relocation-model=static",
         format!("link-arg=--export={SOLANA_COMPILER_BUILTINS_SYMBOLS}"),
         format!("link-arg=--llvm-args=-bpf-stack-size={stack_size}"),
         "link-arg=--llvm-args=--bpf-max-stores-per-memfunc=5",
@@ -216,8 +242,7 @@ fn main() -> Result<ExitCode> {
         "link-arg=--llvm-args=--disable-ldsx",
         "link-arg=--llvm-args=--disable-movsx",
         "link-arg=--llvm-args=--disable-bswap",
-        "link-arg=--llvm-args=--disable-gotol",
-        format!("target-cpu={cpu}");
+        "link-arg=--llvm-args=--disable-gotol";
         pre_link_flag.to_string_lossy(),
         pre_link_arg.to_string_lossy(),
         // Code is generated in the linker. This comes before the
@@ -226,11 +251,8 @@ fn main() -> Result<ExitCode> {
         // override it, so the project can still opt out.
         "-Z",
         "pre-link-arg=--cpu-features=+allows-misaligned-mem-access",
-        "--cfg=target_os=\"solana\"",
-        "--cfg=target_feature=\"static-syscalls\"",
-        "-A",
-        "explicit_builtin_cfgs_in_flags",
     );
+    rustflags.extend(target_cfg_rustflags(build_config.arch));
     if !project_flags.iter().chain(&extra_flags).any(|flag| {
         let flag = flag.strip_prefix("-C").unwrap_or(flag).trim_start();
         flag == "link-arg=--deploy" || flag.starts_with("link-arg=--deploy=")
@@ -247,7 +269,7 @@ fn main() -> Result<ExitCode> {
     if debug {
         rustflags.extend(["-C".into(), "link-arg=--btf".into()]);
     }
-    if let Some(path) = cargo_config2::Walk::new(&env::current_dir()?).next() {
+    if let Some(path) = cargo_config2::Walk::new(&current_dir).next() {
         eprintln!("using Cargo config at {}", path.display());
     }
 
@@ -264,7 +286,7 @@ fn main() -> Result<ExitCode> {
     }
     command
         .arg("--target")
-        .arg("bpfel-unknown-none")
+        .arg(BPFEL_TARGET)
         .arg("-Z")
         .arg("build-std=core,alloc")
         // Cargo merges these after any rustflags from Cargo config, and before

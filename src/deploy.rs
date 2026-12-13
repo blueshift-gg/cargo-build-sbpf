@@ -64,7 +64,7 @@ pub fn cargo_config_args(cargo_args: &[OsString]) -> Vec<String> {
 }
 
 /// The values of `--name value` or `--name=value` before the separator.
-fn cargo_arg_values<'a>(
+pub fn cargo_arg_values<'a>(
     args: &'a [OsString],
     name: &'a str,
 ) -> impl Iterator<Item = OsString> + 'a {

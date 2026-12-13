@@ -25,6 +25,7 @@ path = "src/bin/test-sbpf.rs"
 [dependencies]
 anyhow = "1.0.103"
 cargo-config2 = "0.1"
+cargo-platform = "0.3"
 cargo_metadata = "0.23"
 clap = { version = "4.5", features = ["derive"] }
 dialoguer = "0.12"
