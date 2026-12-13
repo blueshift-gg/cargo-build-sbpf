@@ -5,4 +5,6 @@ mod cli;
 mod deploy;
 
 pub use cli::{BuildOptions, SbpfArch};
-pub use deploy::{cargo_config_args, deploy_dir, metadata_command};
+pub use deploy::{
+    cargo_arg_values, cargo_config_args, deploy_dir, metadata_command,
+};
