@@ -29,7 +29,7 @@
 use std::{
     collections::{hash_map::DefaultHasher, BTreeMap},
     env,
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fs,
     hash::{Hash as _, Hasher as _},
     io::BufReader,
@@ -38,17 +38,18 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use cargo_metadata::{Message, MetadataCommand};
+use cargo_metadata::Message;
 use serde::Deserialize;
 
-use cargo_build_sbpf::{cargo_arg_values, cargo_config_args, SbpfArch};
 use cargo_platform::{Cfg, CfgExpr};
 
-use crate::{
-    append_rustflags, target_cfg_rustflags, BPFEL_TARGET, TARGET_RUSTFLAGS,
-};
+use crate::{cargo_arg_values, cargo_config_args, SbpfArch};
 
-use super::config::{forwarded_profile, BuildConfig};
+use super::{
+    append_rustflags, cargo_command,
+    config::{forwarded_profile, BuildConfig},
+    metadata_command, target_cfg_rustflags, BPFEL_TARGET, TARGET_RUSTFLAGS,
+};
 
 const CRATE: &str = "solana-compiler-builtins";
 
@@ -72,18 +73,34 @@ const CACHE_ENV: &str = "SBPF_COMPILER_BUILTINS_CACHE";
 /// Resolves the compiler-builtins artifact for `build_config`, building it
 /// first if the cache has no compatible copy.
 pub(crate) fn ensure(
-    cargo: &OsStr,
+    working_dir: &Path,
     build_config: &BuildConfig,
     cargo_args: &[OsString],
     project_flags: &[String],
 ) -> Result<PathBuf> {
-    let root = cache_root()?;
-    let package = generate_package(&root)?;
-
-    let profile = std_profile(cargo, build_config, cargo_args)?;
+    let profile = std_profile(working_dir, build_config, cargo_args)?;
     let rustflags = rustflags(build_config, &profile, project_flags);
-    let (version, identity) = resolve_identity(cargo, &package, cargo_args)?;
-    let key = cache_key(&rustflags, &version, &identity)?;
+
+    let root = cache_root(working_dir)?;
+    fs::create_dir_all(&root)
+        .with_context(|| format!("failed to create {}", root.display()))?;
+    // The generated package and its cached artifacts are shared by all builds.
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join(".lock"))
+        .with_context(|| {
+            format!(
+                "failed to open the builtins cache lock in {}",
+                root.display()
+            )
+        })?;
+    lock.lock().context("failed to lock the builtins cache")?;
+    let package = generate_package(&root)?;
+    let (version, identity) =
+        resolve_identity(working_dir, &package, cargo_args)?;
+    let key = cache_key(working_dir, &rustflags, &version, &identity)?;
 
     let cache = root.join(&key);
     let artifact = cache.join("libsolana_compiler_builtins.rlib");
@@ -92,7 +109,7 @@ pub(crate) fn ensure(
     }
 
     eprintln!("building {CRATE} {identity} for the SBPF toolchain");
-    build(cargo, &package, &cache, build_config, &rustflags)?;
+    build(working_dir, &package, &cache, build_config, &rustflags)?;
 
     if !artifact.is_file() {
         bail!("built {CRATE} but no rlib landed in {}", cache.display());
@@ -171,13 +188,11 @@ fn write_if_changed(path: &Path, contents: &str) -> Result<bool> {
 /// newer release within `DEPENDENCY`'s range. Removing one artifact directory
 /// only rebuilds the same release.
 fn resolve_identity(
-    cargo: &OsStr,
+    working_dir: &Path,
     package: &Path,
     cargo_args: &[OsString],
 ) -> Result<(String, String)> {
-    let metadata = MetadataCommand::new()
-        .cargo_path(cargo)
-        .env("RUSTUP_TOOLCHAIN", "nightly")
+    let metadata = metadata_command(working_dir)
         .manifest_path(package.join("Cargo.toml"))
         .other_options(cargo_config_args(cargo_args))
         .exec()
@@ -225,18 +240,18 @@ struct UnitTarget {
 /// the arguments forwarded to `cargo build`, so `Cargo.toml`, Cargo config,
 /// `CARGO_PROFILE_*` and `--profile` all count. Nothing is built.
 fn std_profile(
-    cargo: &OsStr,
+    working_dir: &Path,
     build_config: &BuildConfig,
     cargo_args: &[OsString],
 ) -> Result<Profile> {
-    let mut command = Command::new(cargo);
-    command.arg("+nightly").arg("build");
+    let mut command = cargo_command(working_dir);
+    command.arg("build");
     if !build_config.debug && forwarded_profile(cargo_args).is_none() {
         command.arg("--release");
     }
     let output = command
         .arg("--target")
-        .arg("bpfel-unknown-none")
+        .arg(BPFEL_TARGET)
         .arg("-Z")
         .arg("build-std=core,alloc")
         .arg("-Z")
@@ -268,17 +283,15 @@ fn parse_std_profile(unit_graph: &[u8]) -> Result<Profile> {
 
 /// Reads Cargo's merged target rustflags in Cargo's order, with the exact
 /// target first and the matching cfg tables after it.
-pub(crate) fn project_rustflags(
-    cargo: &OsStr,
-    current_dir: &Path,
+pub(super) fn project_rustflags(
+    working_dir: &Path,
     cargo_args: &[OsString],
     cli_arch: Option<SbpfArch>,
     extra_flags: &[String],
 ) -> Result<Vec<String>> {
     let config_args = cargo_config_args(cargo_args);
-    let output = Command::new(cargo)
-        .current_dir(current_dir)
-        .args(["+nightly", "-Z", "unstable-options", "config", "get"])
+    let output = cargo_command(working_dir)
+        .args(["-Z", "unstable-options", "config", "get"])
         .args(["--format", "json-value"])
         .args(&config_args)
         .arg("target")
@@ -316,10 +329,9 @@ pub(crate) fn project_rustflags(
             .0;
     let mut previous_arch = None;
     loop {
-        let mut command = Command::new(cargo);
+        let mut command = cargo_command(working_dir);
         command
-            .current_dir(current_dir)
-            .args(["+nightly", "rustc", "-Z", "unstable-options"])
+            .args(["rustc", "-Z", "unstable-options"])
             .args(["--target", BPFEL_TARGET, "--print=cfg"])
             .env_remove(TARGET_RUSTFLAGS);
         if let Some(manifest) =
@@ -448,6 +460,7 @@ fn rustflags(
 /// an unstable hash costs one rebuild, never a wrong artifact -- and the
 /// version of this tool is part of the key anyway.
 fn cache_key(
+    working_dir: &Path,
     rustflags: &[String],
     version: &str,
     identity: &str,
@@ -458,6 +471,7 @@ fn cache_key(
     identity.hash(&mut hasher);
 
     let output = Command::new("rustup")
+        .current_dir(working_dir)
         .args(["run", "nightly", "rustc", "-vV"])
         .output()
         .context("failed to read the nightly rustc version")?;
@@ -469,18 +483,18 @@ fn cache_key(
     Ok(format!("{version}-{:016x}", hasher.finish()))
 }
 
-fn cache_root() -> Result<PathBuf> {
+fn cache_root(working_dir: &Path) -> Result<PathBuf> {
     if let Some(dir) = env::var_os(CACHE_ENV) {
-        return Ok(PathBuf::from(dir));
+        return Ok(working_dir.join(dir));
     }
-    Ok(home::cargo_home()
+    Ok(home::cargo_home_with_cwd(working_dir)
         .context("failed to locate CARGO_HOME")?
         .join("sbpf-compiler-builtins"))
 }
 
 /// Builds the package into `cache` and keeps the dependency's rlib.
 fn build(
-    cargo: &OsStr,
+    working_dir: &Path,
     package: &Path,
     cache: &Path,
     build_config: &BuildConfig,
@@ -491,15 +505,15 @@ fn build(
         format!("failed to create {}", target_dir.display())
     })?;
 
-    let mut command = Command::new(cargo);
-    command.arg("+nightly").arg("build");
+    let mut command = cargo_command(working_dir);
+    command.arg("build");
     if !build_config.debug {
         command.arg("--release");
     }
     let mut child = command
         .arg("--lib")
         .arg("--target")
-        .arg("bpfel-unknown-none")
+        .arg(BPFEL_TARGET)
         .arg("-Z")
         .arg("build-std=core,alloc")
         .arg("--message-format=json-render-diagnostics")
@@ -545,9 +559,12 @@ fn build(
         .with_context(|| format!("cargo built {CRATE} but no rlib found"))?;
 
     let artifact = cache.join("libsolana_compiler_builtins.rlib");
-    fs::copy(&rlib, &artifact).with_context(|| {
-        format!("failed to copy {rlib} to {}", artifact.display())
-    })?;
+    let partial = artifact.with_extension("rlib.tmp");
+    fs::copy(&rlib, &partial)
+        .and_then(|_| fs::rename(&partial, &artifact))
+        .with_context(|| {
+            format!("failed to publish {rlib} at {}", artifact.display())
+        })?;
     Ok(())
 }
 

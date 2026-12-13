@@ -1,7 +1,8 @@
 use std::ffi::OsString;
 
 use anyhow::{anyhow, bail, Context, Result};
-use cargo_build_sbpf::SbpfArch;
+
+use crate::SbpfArch;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BuildConfig {
@@ -200,7 +201,7 @@ mod tests {
 
     #[test]
     fn reads_the_target_rustflags_of_every_config() {
-        use std::{env, ffi::OsStr, fs, path::Path};
+        use std::{env, fs, path::Path};
 
         use crate::build::builtins::project_rustflags;
 
@@ -233,13 +234,7 @@ retry = 3
         .unwrap();
 
         let load = |dir: &Path, cli_arch| {
-            let flags = project_rustflags(
-                OsStr::new("cargo"),
-                dir,
-                &[],
-                cli_arch,
-                &[],
-            )?;
+            let flags = project_rustflags(dir, &[], cli_arch, &[])?;
             BuildConfig::load(cli_arch, false, false, &flags)
         };
         let loaded = load(&project, None);

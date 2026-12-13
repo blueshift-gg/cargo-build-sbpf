@@ -1,11 +1,11 @@
 use std::{
     env,
     ffi::{OsStr, OsString},
-    process::{Command, ExitCode, ExitStatus},
+    process::{Command, ExitCode},
 };
 
 use anyhow::{Context, Result};
-use cargo_build_sbpf::{deploy_dir, metadata_command, BuildOptions};
+use cargo_build_sbpf::{cli, deploy_dir, metadata_command, BuildOptions};
 use cargo_metadata::Package;
 use clap::Parser;
 
@@ -17,20 +17,10 @@ enum CargoCli {
 }
 
 fn main() -> Result<ExitCode> {
-    let args: Vec<_> = env::args_os().collect();
-    let CargoCli::TestSbpf(options) = CargoCli::parse_from(&args);
-
-    let builder = env::current_exe()?.with_file_name(format!(
-        "cargo-build-sbpf{}",
-        env::consts::EXE_SUFFIX
-    ));
-    let status = Command::new(&builder)
-        .arg("build-sbpf")
-        .args(args.iter().skip(2))
-        .status()
-        .with_context(|| format!("failed to run {}", builder.display()))?;
-    if !status.success() || options.version {
-        return Ok(child_exit(status));
+    let CargoCli::TestSbpf(options) = CargoCli::parse();
+    let status = cli::run_build(&options)?;
+    if status != ExitCode::SUCCESS || options.version {
+        return Ok(status);
     }
 
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
@@ -43,7 +33,7 @@ fn main() -> Result<ExitCode> {
     if options.verbose {
         test.arg("--verbose");
     }
-    Ok(child_exit(test.status().context("failed to run cargo test")?))
+    Ok(cli::child_exit(test.status().context("failed to run cargo test")?))
 }
 
 /// Enable the test features declared by the packages Cargo will test.
@@ -188,10 +178,6 @@ fn host_test_args(args: &[OsString]) -> Vec<OsString> {
     test_args
 }
 
-fn child_exit(status: ExitStatus) -> ExitCode {
-    ExitCode::from(status.code().unwrap_or(1).try_into().unwrap_or(1))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,6 +197,7 @@ mod tests {
             "extra",
         ])
         .unwrap();
+        assert_eq!(options.working_dir, std::path::Path::new("."));
         assert!(options.debug);
         assert_eq!(
             options.cargo_args,
