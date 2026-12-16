@@ -38,7 +38,7 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use cargo_metadata::Message;
+use cargo_metadata::{Message, TargetKind};
 use serde::Deserialize;
 
 use cargo_platform::{Cfg, CfgExpr};
@@ -229,12 +229,15 @@ pub(crate) struct UnitGraph {
 }
 
 impl UnitGraph {
-    /// The packages the build was asked for, as opposed to the ones it only
-    /// builds as their dependencies.
-    pub(crate) fn requested_packages(&self) -> HashSet<&str> {
+    /// Packages whose program libraries are Cargo build roots.
+    pub(crate) fn requested_program_packages(&self) -> HashSet<&str> {
         self.roots
             .iter()
             .filter_map(|&root| self.units.get(root))
+            .filter(|unit| {
+                unit.mode == "build"
+                    && unit.target.kind.contains(&TargetKind::CDyLib)
+            })
             .map(|unit| unit.pkg_id.as_str())
             .collect()
     }
@@ -246,6 +249,7 @@ struct Unit {
     pkg_id: String,
     #[serde(default)]
     is_std: bool,
+    mode: String,
     target: UnitTarget,
     profile: Profile,
 }
@@ -253,6 +257,7 @@ struct Unit {
 #[derive(Deserialize)]
 struct UnitTarget {
     name: String,
+    kind: Vec<TargetKind>,
 }
 
 /// Reads Cargo's unit graph for the same build, including the arguments
@@ -644,22 +649,32 @@ mod tests {
     }
 
     #[test]
-    fn requested_packages_are_the_roots() {
+    fn requested_programs_need_a_cdylib_build_root() {
+        // Cargo can compile beta's program library as a dependency of its
+        // own example or test harness without selecting the library to build.
         let unit_graph: UnitGraph = serde_json::from_slice(
-            br#"{"version": 1, "roots": [1], "units": [
+            br#"{"version": 1, "roots": [1, 2, 3], "units": [
             {"pkg_id": "path+file:///ws/programs/beta#0.1.0",
-             "target": {"name": "beta"},
+             "mode": "build", "target": {"name": "beta", "kind": ["cdylib", "rlib"]},
              "profile": {"opt_level": "3", "overflow_checks": false,
                          "debug_assertions": false, "debuginfo": 0}},
             {"pkg_id": "path+file:///ws/programs/alpha#0.1.0",
-             "target": {"name": "alpha"},
+             "mode": "build", "target": {"name": "alpha", "kind": ["cdylib"]},
+             "profile": {"opt_level": "3", "overflow_checks": false,
+                         "debug_assertions": false, "debuginfo": 0}},
+            {"pkg_id": "path+file:///ws/programs/beta#0.1.0",
+             "mode": "build", "target": {"name": "driver", "kind": ["example"]},
+             "profile": {"opt_level": "3", "overflow_checks": false,
+                         "debug_assertions": false, "debuginfo": 0}},
+            {"pkg_id": "path+file:///ws/programs/beta#0.1.0",
+             "mode": "test", "target": {"name": "beta", "kind": ["cdylib", "rlib"]},
              "profile": {"opt_level": "3", "overflow_checks": false,
                          "debug_assertions": false, "debuginfo": 0}}
         ]}"#,
         )
         .unwrap();
         assert_eq!(
-            unit_graph.requested_packages(),
+            unit_graph.requested_program_packages(),
             HashSet::from(["path+file:///ws/programs/alpha#0.1.0"])
         );
     }
@@ -669,13 +684,14 @@ mod tests {
         // A project crate may also be called `compiler_builtins`; only the
         // standard library's counts.
         let unit_graph = br#"{"version": 1, "roots": [], "units": [
-            {"is_std": true, "target": {"name": "core"},
+            {"is_std": true, "mode": "build", "target": {"name": "core", "kind": ["lib"]},
              "profile": {"opt_level": "3", "overflow_checks": false,
                          "debug_assertions": false, "debuginfo": 0}},
-            {"target": {"name": "compiler_builtins"},
+            {"mode": "build", "target": {"name": "compiler_builtins", "kind": ["lib"]},
              "profile": {"opt_level": "0", "overflow_checks": false,
                          "debug_assertions": false, "debuginfo": 2}},
-            {"is_std": true, "target": {"name": "compiler_builtins"},
+            {"is_std": true, "mode": "build",
+             "target": {"name": "compiler_builtins", "kind": ["lib"]},
              "profile": {"opt_level": "s", "overflow_checks": true,
                          "debug_assertions": true,
                          "debuginfo": "line-tables-only"}}

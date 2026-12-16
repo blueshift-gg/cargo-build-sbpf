@@ -8,7 +8,7 @@ use std::{
     error::Error,
     ffi::{OsStr, OsString},
     fmt, fs,
-    io::{self, BufRead as _, BufReader, Write as _},
+    io::{self, BufRead as _, BufReader, Read as _, Write as _},
     path::{self, Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
 };
@@ -33,9 +33,7 @@ const TARGET_RUSTFLAGS: &str = "CARGO_TARGET_BPFEL_UNKNOWN_NONE_RUSTFLAGS";
 /// Artifacts produced or reused by a successful build.
 #[derive(Debug)]
 pub struct BuildOutput {
-    /// SBPF programs Cargo reported for the packages the build was asked
-    /// for. A program built only as another one's dependency, often with
-    /// `no-entrypoint`, is left out.
+    /// SBPF program artifacts for Cargo's selected program library targets.
     pub programs: Vec<ProgramArtifact>,
 }
 
@@ -294,17 +292,42 @@ pub fn build(options: &BuildOptions) -> Result<BuildOutput, BuildError> {
     let mut child = command.spawn().context("failed to start Cargo build")?;
     let stdout =
         child.stdout.take().context("failed to pipe Cargo's stdout")?;
-    let programs = collect_programs(
+    let reported_programs = collect_programs(
         stdout,
         &working_dir,
-        &unit_graph.requested_packages(),
+        &unit_graph.requested_program_packages(),
         message_format,
     );
     let status = child.wait().context("failed to wait for Cargo build")?;
     if !status.success() {
         return Err(BuildError::CargoFailed(status));
     }
-    Ok(BuildOutput { programs: programs? })
+
+    // Cargo can report host and SBPF artifacts for the same package and target
+    // when it is also a build dependency. Their ELF headers identify the
+    // architecture even when Cargo uses a custom build directory.
+    let is_sbpf_elf = |path: &Path| -> Result<bool> {
+        const EM_BPF: u16 = 247;
+        const EM_SBPF: u16 = 263;
+
+        let mut header = [0; 64];
+        fs::File::open(path)
+            .and_then(|mut artifact| artifact.read_exact(&mut header))
+            .with_context(|| {
+                format!("failed to read the ELF header of {}", path.display())
+            })?;
+        let elf64_little_endian = header.starts_with(b"\x7fELF\x02\x01");
+        let machine = u16::from_le_bytes([header[18], header[19]]);
+        Ok(elf64_little_endian && matches!(machine, EM_BPF | EM_SBPF))
+    };
+
+    let mut programs = Vec::new();
+    for program in reported_programs? {
+        if is_sbpf_elf(&program.elf_path)? {
+            programs.push(program);
+        }
+    }
+    Ok(BuildOutput { programs })
 }
 
 /// Cargo can run the linker from the workspace root even when the build starts
