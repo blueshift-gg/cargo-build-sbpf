@@ -8,7 +8,7 @@ Build a Solana program with upstream nightly Rust.
 cargo install cargo-build-sbpf
 ```
 
-Install or update the nightly toolchain and sbpf-linker
+Install or update the nightly toolchain, `rust-src`, and sbpf-linker
 
 ```sh
 cargo build-sbpf setup
@@ -42,13 +42,13 @@ tests can load the compiled programs. It also enables any `test-sbf` and
 
 ## Setup
 
-Minimum requirement to build a Solana program
+Minimum requirements for building a Solana program
 
-- nightly Rust 1.100 or newer
+- nightly Rust 1.100 or newer with `rust-src`
 - `sbpf-linker` ^0.2.8
 
-Run `cargo build-sbpf setup` after an install or an upgrade, it installs or updates:
+After installing or upgrading, run `cargo build-sbpf setup`. It installs or updates these dependencies.
 
-- nightly, with `rustup`;
-- the latest `cargo-binstall`, with stable Cargo, if it is missing;
-- the newest matching `sbpf-linker`, with `cargo binstall`.
+- Nightly Rust and its `rust-src` component, using `rustup`
+- The latest `cargo-binstall` if it is missing, using stable Cargo
+- The newest matching `sbpf-linker`, using `cargo binstall`
