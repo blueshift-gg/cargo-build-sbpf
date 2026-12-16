@@ -31,6 +31,14 @@ pub fn setup() -> Result<()> {
         Some(_) => {}
     }
 
+    run(Command::new("rustup").args([
+        "component",
+        "add",
+        "rust-src",
+        "--toolchain",
+        "nightly",
+    ]))?;
+
     let requirement = sbpf_linker_requirement();
     if compatible_linker(&requirement, &working_dir).is_none() {
         let cargo_binstall = match find("cargo-binstall", &working_dir) {
@@ -50,7 +58,7 @@ pub fn setup() -> Result<()> {
     }
 
     check(&working_dir).map_err(anyhow::Error::msg)?;
-    eprintln!("setup complete: nightly and sbpf-linker are up to date");
+    eprintln!("setup complete: nightly, rust-src, and sbpf-linker are ready");
     Ok(())
 }
 
@@ -91,8 +99,8 @@ pub(crate) fn print_versions() {
     }
 }
 
-/// Everything a build needs, without changing anything. On success, the
-/// directory holding sbpf-linker; otherwise, what is missing or too old.
+/// Checks the nightly compiler version and returns the directory holding a
+/// compatible sbpf-linker.
 pub(crate) fn check(
     working_dir: &Path,
 ) -> std::result::Result<PathBuf, String> {

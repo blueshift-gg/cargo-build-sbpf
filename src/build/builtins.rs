@@ -48,7 +48,8 @@ use crate::{cargo_arg_values, cargo_config_args, SbpfArch};
 use super::{
     append_rustflags, cargo_command,
     config::{forwarded_profile, BuildConfig},
-    metadata_command, target_cfg_rustflags, BPFEL_TARGET, TARGET_RUSTFLAGS,
+    metadata_command, target_cfg_rustflags, BuildError, BPFEL_TARGET,
+    TARGET_RUSTFLAGS,
 };
 
 const CRATE: &str = "solana-compiler-builtins";
@@ -77,7 +78,7 @@ pub(crate) fn ensure(
     build_config: &BuildConfig,
     cargo_args: &[OsString],
     project_flags: &[String],
-) -> Result<PathBuf> {
+) -> Result<PathBuf, BuildError> {
     let profile = std_profile(working_dir, build_config, cargo_args)?;
     let rustflags = rustflags(build_config, &profile, project_flags);
 
@@ -112,7 +113,11 @@ pub(crate) fn ensure(
     build(working_dir, &package, &cache, build_config, &rustflags)?;
 
     if !artifact.is_file() {
-        bail!("built {CRATE} but no rlib landed in {}", cache.display());
+        return Err(anyhow::anyhow!(
+            "built {CRATE} but no rlib landed in {}",
+            cache.display()
+        )
+        .into());
     }
     Ok(artifact)
 }
@@ -243,7 +248,7 @@ fn std_profile(
     working_dir: &Path,
     build_config: &BuildConfig,
     cargo_args: &[OsString],
-) -> Result<Profile> {
+) -> Result<Profile, BuildError> {
     let mut command = cargo_command(working_dir);
     command.arg("build");
     if !build_config.debug && forwarded_profile(cargo_args).is_none() {
@@ -261,13 +266,27 @@ fn std_profile(
         .output()
         .context("failed to read Cargo's unit graph")?;
     if !output.status.success() {
-        bail!(
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // Cargo resolves the standard library from the compiler chosen for
+        // this build, which may differ from rustup's nightly compiler.
+        if stderr.lines().any(|line| {
+            let line = line.trim();
+            line == "rustup component add rust-src"
+                || line
+                    .starts_with("rustup component add rust-src --toolchain ")
+        }) {
+            return Err(BuildError::ToolchainUnavailable(
+                stderr.trim().into(),
+            ));
+        }
+        return Err(anyhow::anyhow!(
             "reading Cargo's unit graph failed with status {}:\n{}",
             output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+            stderr.trim()
+        )
+        .into());
     }
-    parse_std_profile(&output.stdout)
+    parse_std_profile(&output.stdout).map_err(BuildError::from)
 }
 
 fn parse_std_profile(unit_graph: &[u8]) -> Result<Profile> {

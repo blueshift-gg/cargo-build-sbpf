@@ -89,7 +89,8 @@ impl From<anyhow::Error> for BuildError {
 
 /// Builds the selected packages and returns the linked SBPF programs.
 ///
-/// Requires a compatible nightly toolchain and sbpf-linker installation.
+/// Requires a compatible nightly toolchain, Rust standard library sources,
+/// and sbpf-linker.
 /// Diagnostics are streamed as Cargo runs. An explicit JSON message format
 /// also forwards Cargo's stdout. By default, the caller publishes the
 /// returned ELF files.
