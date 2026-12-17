@@ -27,7 +27,7 @@
 //! structure for no reason.
 
 use std::{
-    collections::{hash_map::DefaultHasher, BTreeMap},
+    collections::{hash_map::DefaultHasher, BTreeMap, HashSet},
     env,
     ffi::OsString,
     fs,
@@ -38,7 +38,7 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use cargo_metadata::Message;
+use cargo_metadata::{Message, TargetKind};
 use serde::Deserialize;
 
 use cargo_platform::{Cfg, CfgExpr};
@@ -76,11 +76,12 @@ const CACHE_ENV: &str = "SBPF_COMPILER_BUILTINS_CACHE";
 pub(crate) fn ensure(
     working_dir: &Path,
     build_config: &BuildConfig,
+    unit_graph: &UnitGraph,
     cargo_args: &[OsString],
     project_flags: &[String],
-) -> Result<PathBuf, BuildError> {
-    let profile = std_profile(working_dir, build_config, cargo_args)?;
-    let rustflags = rustflags(build_config, &profile, project_flags);
+) -> Result<PathBuf> {
+    let profile = std_profile(unit_graph)?;
+    let rustflags = rustflags(build_config, profile, project_flags);
 
     let root = cache_root(working_dir)?;
     fs::create_dir_all(&root)
@@ -113,11 +114,7 @@ pub(crate) fn ensure(
     build(working_dir, &package, &cache, build_config, &rustflags)?;
 
     if !artifact.is_file() {
-        return Err(anyhow::anyhow!(
-            "built {CRATE} but no rlib landed in {}",
-            cache.display()
-        )
-        .into());
+        bail!("built {CRATE} but no rlib landed in {}", cache.display());
     }
     Ok(artifact)
 }
@@ -223,15 +220,36 @@ struct Profile {
     debuginfo: serde_json::Value,
 }
 
+/// Cargo's plan for a build: what it would compile, and for which packages.
 #[derive(Deserialize)]
-struct UnitGraph {
+pub(crate) struct UnitGraph {
     units: Vec<Unit>,
+    #[serde(default)]
+    roots: Vec<usize>,
+}
+
+impl UnitGraph {
+    /// Packages whose program libraries are Cargo build roots.
+    pub(crate) fn requested_program_packages(&self) -> HashSet<&str> {
+        self.roots
+            .iter()
+            .filter_map(|&root| self.units.get(root))
+            .filter(|unit| {
+                unit.mode == "build"
+                    && unit.target.kind.contains(&TargetKind::CDyLib)
+            })
+            .map(|unit| unit.pkg_id.as_str())
+            .collect()
+    }
 }
 
 #[derive(Deserialize)]
 struct Unit {
     #[serde(default)]
+    pkg_id: String,
+    #[serde(default)]
     is_std: bool,
+    mode: String,
     target: UnitTarget,
     profile: Profile,
 }
@@ -239,16 +257,17 @@ struct Unit {
 #[derive(Deserialize)]
 struct UnitTarget {
     name: String,
+    kind: Vec<TargetKind>,
 }
 
-/// Reads that profile from Cargo's unit graph for the same build, including
-/// the arguments forwarded to `cargo build`, so `Cargo.toml`, Cargo config,
+/// Reads Cargo's unit graph for the same build, including the arguments
+/// forwarded to `cargo build`, so `Cargo.toml`, Cargo config,
 /// `CARGO_PROFILE_*` and `--profile` all count. Nothing is built.
-fn std_profile(
+pub(crate) fn unit_graph(
     working_dir: &Path,
     build_config: &BuildConfig,
     cargo_args: &[OsString],
-) -> Result<Profile, BuildError> {
+) -> Result<UnitGraph, BuildError> {
     let mut command = cargo_command(working_dir);
     command.arg("build");
     if !build_config.debug && forwarded_profile(cargo_args).is_none() {
@@ -286,17 +305,17 @@ fn std_profile(
         )
         .into());
     }
-    parse_std_profile(&output.stdout).map_err(BuildError::from)
+    serde_json::from_slice(&output.stdout)
+        .context("failed to parse Cargo's unit graph")
+        .map_err(BuildError::from)
 }
 
-fn parse_std_profile(unit_graph: &[u8]) -> Result<Profile> {
-    let graph: UnitGraph = serde_json::from_slice(unit_graph)
-        .context("failed to parse Cargo's unit graph")?;
-    graph
+fn std_profile(unit_graph: &UnitGraph) -> Result<&Profile> {
+    unit_graph
         .units
-        .into_iter()
+        .iter()
         .find(|unit| unit.is_std && unit.target.name == "compiler_builtins")
-        .map(|unit| unit.profile)
+        .map(|unit| &unit.profile)
         .context("Cargo's unit graph has no standard `compiler_builtins`")
 }
 
@@ -630,22 +649,56 @@ mod tests {
     }
 
     #[test]
+    fn requested_programs_need_a_cdylib_build_root() {
+        // Cargo can compile beta's program library as a dependency of its
+        // own example or test harness without selecting the library to build.
+        let unit_graph: UnitGraph = serde_json::from_slice(
+            br#"{"version": 1, "roots": [1, 2, 3], "units": [
+            {"pkg_id": "path+file:///ws/programs/beta#0.1.0",
+             "mode": "build", "target": {"name": "beta", "kind": ["cdylib", "rlib"]},
+             "profile": {"opt_level": "3", "overflow_checks": false,
+                         "debug_assertions": false, "debuginfo": 0}},
+            {"pkg_id": "path+file:///ws/programs/alpha#0.1.0",
+             "mode": "build", "target": {"name": "alpha", "kind": ["cdylib"]},
+             "profile": {"opt_level": "3", "overflow_checks": false,
+                         "debug_assertions": false, "debuginfo": 0}},
+            {"pkg_id": "path+file:///ws/programs/beta#0.1.0",
+             "mode": "build", "target": {"name": "driver", "kind": ["example"]},
+             "profile": {"opt_level": "3", "overflow_checks": false,
+                         "debug_assertions": false, "debuginfo": 0}},
+            {"pkg_id": "path+file:///ws/programs/beta#0.1.0",
+             "mode": "test", "target": {"name": "beta", "kind": ["cdylib", "rlib"]},
+             "profile": {"opt_level": "3", "overflow_checks": false,
+                         "debug_assertions": false, "debuginfo": 0}}
+        ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            unit_graph.requested_program_packages(),
+            HashSet::from(["path+file:///ws/programs/alpha#0.1.0"])
+        );
+    }
+
+    #[test]
     fn follows_the_standard_librarys_profile_and_rustflags() {
         // A project crate may also be called `compiler_builtins`; only the
         // standard library's counts.
         let unit_graph = br#"{"version": 1, "roots": [], "units": [
-            {"is_std": true, "target": {"name": "core"},
+            {"is_std": true, "mode": "build", "target": {"name": "core", "kind": ["lib"]},
              "profile": {"opt_level": "3", "overflow_checks": false,
                          "debug_assertions": false, "debuginfo": 0}},
-            {"target": {"name": "compiler_builtins"},
+            {"mode": "build", "target": {"name": "compiler_builtins", "kind": ["lib"]},
              "profile": {"opt_level": "0", "overflow_checks": false,
                          "debug_assertions": false, "debuginfo": 2}},
-            {"is_std": true, "target": {"name": "compiler_builtins"},
+            {"is_std": true, "mode": "build",
+             "target": {"name": "compiler_builtins", "kind": ["lib"]},
              "profile": {"opt_level": "s", "overflow_checks": true,
                          "debug_assertions": true,
                          "debuginfo": "line-tables-only"}}
         ]}"#;
-        let profile = parse_std_profile(unit_graph).unwrap();
+        let unit_graph: UnitGraph =
+            serde_json::from_slice(unit_graph).unwrap();
+        let profile = std_profile(&unit_graph).unwrap();
         let project = ["-C", "overflow-checks=off", "-C", "target-cpu=v2"]
             .map(str::to_string);
         let flags = rustflags(
@@ -654,7 +707,7 @@ mod tests {
                 simd_0460: false,
                 debug: false,
             },
-            &profile,
+            profile,
             &project,
         );
         let position = |flag: &str| {
