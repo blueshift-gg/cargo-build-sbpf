@@ -24,11 +24,12 @@ ARGUMENTS:
     [CARGO_ARGS]...    Arguments passed directly to `cargo +nightly build`
 
 OPTIONS:
-        --dump <DIR>     Dump the LLVM `.ll` and CFG `.dot` files into the directory
-        --debug          Build in debug mode
-    -h, --help           Print help
-    -v, --verbose        Show the Cargo command and enable Cargo's verbose output
-    -V, --version        Print version
+        --dump               Write an ELF report and disassembly beside each program
+        --debug-dump <DIR>   Dump the LLVM `.ll` and CFG `.dot` files into the directory
+        --debug              Build in debug mode
+    -h, --help               Print help
+    -v, --verbose            Show the Cargo command and enable Cargo's verbose output
+    -V, --version            Print version
 ```
 
 Both commands accept the same options and use the same SBPF build
@@ -39,6 +40,10 @@ Programs go to `deploy` in Cargo's target directory (`target/deploy` by
 default). `cargo test-sbpf` sets `SBF_OUT_DIR` to that directory so host
 tests can load the compiled programs. It also enables any `test-sbf` and
 `test-bpf` features declared by the packages under test.
+
+`--dump` writes `<program>-dump.txt` in the deploy directory. It uses
+nightly's `llvm-tools` component, which you can install with
+`rustup component add llvm-tools --toolchain nightly`.
 
 ## Setup
 
