@@ -47,7 +47,7 @@ use crate::{cargo_arg_values, cargo_config_args, SbpfArch};
 
 use super::{
     append_rustflags, cargo_command,
-    config::{forwarded_profile, BuildConfig},
+    config::{codegen_flag, forwarded_profile, BuildConfig},
     metadata_command, target_cfg_rustflags, BuildError, BPFEL_TARGET,
     TARGET_RUSTFLAGS,
 };
@@ -434,6 +434,10 @@ fn decode_rustflags(flags: serde_json::Value) -> Result<Vec<String>> {
 /// settings, so the project's rustflags override its profile and the SBPF
 /// settings override both.
 ///
+/// Compile the fallback at opt-level 3 for size modes. Size optimization can
+/// leave calls to helpers from the fallback's own build of `core`. The final
+/// link uses the application's `core`, so those symbols would be unresolved.
+///
 /// The panic strategy is `immediate-abort`. With `abort`, a failed overflow
 /// check or debug assertion calls `core`'s panic functions, and those calls
 /// name the `core` built here, not the application's, so the link fails. With
@@ -456,9 +460,13 @@ fn rustflags(
         serde_json::Value::String(level) => level.clone(),
         level => level.to_string(),
     };
+    let opt_level = match profile.opt_level.as_str() {
+        "s" | "z" => "3",
+        level => level,
+    };
     let mut flags: Vec<String> = [
         "-C",
-        &format!("opt-level={}", profile.opt_level),
+        &format!("opt-level={opt_level}"),
         "-C",
         &format!("overflow-checks={}", on_off(profile.overflow_checks)),
         "-C",
@@ -470,6 +478,13 @@ fn rustflags(
     .map(str::to_string)
     .collect();
     flags.extend_from_slice(project);
+    let project_opt_level = project
+        .iter()
+        .rev()
+        .find_map(|flag| codegen_flag(flag).strip_prefix("opt-level="));
+    if matches!(project_opt_level, Some("s" | "z")) {
+        flags.extend(["-C".into(), "opt-level=3".into()]);
+    }
     flags.extend(
         [
             "-Z",
@@ -692,7 +707,7 @@ mod tests {
                          "debug_assertions": false, "debuginfo": 2}},
             {"is_std": true, "mode": "build",
              "target": {"name": "compiler_builtins", "kind": ["lib"]},
-             "profile": {"opt_level": "s", "overflow_checks": true,
+             "profile": {"opt_level": "2", "overflow_checks": true,
                          "debug_assertions": true,
                          "debuginfo": "line-tables-only"}}
         ]}"#;
@@ -717,7 +732,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{flag} not in {flags:?}"))
         };
         for flag in [
-            "opt-level=s",
+            "opt-level=2",
             "debug-assertions=on",
             "debuginfo=line-tables-only",
             "panic=immediate-abort",
@@ -730,5 +745,34 @@ mod tests {
             position("overflow-checks=on") < position("overflow-checks=off")
         );
         assert!(position("target-cpu=v2") < position("target-cpu=v4"));
+    }
+
+    #[test]
+    fn keeps_size_optimization_out_of_the_fallback() {
+        let config =
+            BuildConfig { arch: SbpfArch::V3, simd_0460: false, debug: false };
+        let mut profile = Profile {
+            opt_level: String::new(),
+            overflow_checks: false,
+            debug_assertions: false,
+            debuginfo: 0.into(),
+        };
+        let cases: &[(&str, &[&str], &str)] = &[
+            ("s", &[], "3"),
+            ("z", &[], "3"),
+            ("2", &["-C", "opt-level=s"], "3"),
+            ("2", &["--codegen=opt-level=z"], "3"),
+            ("s", &["-Copt-level=z", "-C", "opt-level=1"], "1"),
+        ];
+        for &(profile_opt_level, project, expected) in cases {
+            profile.opt_level = profile_opt_level.into();
+            let project =
+                project.iter().map(|flag| (*flag).into()).collect::<Vec<_>>();
+            let flags = rustflags(&config, &profile, &project);
+            let actual = flags.iter().rev().find_map(|flag| {
+                codegen_flag(flag).strip_prefix("opt-level=")
+            });
+            assert_eq!(actual, Some(expected));
+        }
     }
 }

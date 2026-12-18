@@ -203,18 +203,11 @@ pub fn build(options: &BuildOptions) -> Result<BuildOutput, BuildError> {
         "pre-link-arg=--cpu-features=+allows-misaligned-mem-access",
     );
     rustflags.extend(target_cfg_rustflags(build_config.arch));
-    if !project_flags.iter().chain(&extra_flags).any(|flag| {
-        let flag = flag.strip_prefix("-C").unwrap_or(flag).trim_start();
-        flag == "link-arg=--deploy" || flag.starts_with("link-arg=--deploy=")
-    }) {
-        // Let the caller publish artifacts after Cargo has finished.
-        rustflags.extend(["-C".into(), "link-arg=--deploy=false".into()]);
-    }
     if !has_arch {
         rustflags.extend(["-C".into(), format!("link-arg=--arch={arch}")]);
     }
-    if let Some(path) = &options.dump {
-        rustflags.extend(dump_rustflags(&working_dir, path)?);
+    if let Some(path) = &options.debug_dump {
+        rustflags.extend(debug_dump_rustflags(&working_dir, path)?);
     }
     if options.debug {
         rustflags.extend(["-C".into(), "link-arg=--btf".into()]);
@@ -332,9 +325,12 @@ pub fn build(options: &BuildOptions) -> Result<BuildOutput, BuildError> {
 
 /// Cargo can run the linker from the workspace root even when the build starts
 /// in a member directory.
-fn dump_rustflags(working_dir: &Path, dir: &Path) -> Result<[String; 4]> {
+fn debug_dump_rustflags(
+    working_dir: &Path,
+    dir: &Path,
+) -> Result<[String; 4]> {
     if dir.as_os_str().is_empty() {
-        bail!("invalid --dump directory: path is empty");
+        bail!("invalid --debug-dump directory: path is empty");
     }
     let dir = working_dir.join(dir);
     Ok([
@@ -504,10 +500,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dump_directory_is_relative_to_the_build_directory() {
+    fn debug_dump_directory_is_relative_to_the_build_directory() {
         let working_dir = env::current_dir().unwrap().join("program");
         let expected = working_dir.join("dumps");
-        let flags = dump_rustflags(&working_dir, Path::new("dumps")).unwrap();
+        let flags =
+            debug_dump_rustflags(&working_dir, Path::new("dumps")).unwrap();
         assert_eq!(
             flags[1],
             format!("link-arg=--dump-module={}", expected.display())
@@ -516,7 +513,10 @@ mod tests {
             flags[3],
             format!("link-arg=--dump-cfg-dir={}", expected.display())
         );
-        assert_eq!(dump_rustflags(&working_dir, &expected).unwrap(), flags);
+        assert_eq!(
+            debug_dump_rustflags(&working_dir, &expected).unwrap(),
+            flags
+        );
     }
 
     #[test]

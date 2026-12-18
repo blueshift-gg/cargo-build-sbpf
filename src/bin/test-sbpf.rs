@@ -192,6 +192,9 @@ mod tests {
             "cargo",
             "test-sbpf",
             "--debug",
+            "--dump",
+            "--debug-dump",
+            "dumps",
             "--",
             "--features",
             "extra",
@@ -199,6 +202,11 @@ mod tests {
         .unwrap();
         assert_eq!(options.working_dir, std::path::Path::new("."));
         assert!(options.debug);
+        assert!(options.dump_elf);
+        assert_eq!(
+            options.debug_dump.as_deref(),
+            Some(std::path::Path::new("dumps"))
+        );
         assert_eq!(
             options.cargo_args,
             ["--features", "extra"].map(OsString::from)

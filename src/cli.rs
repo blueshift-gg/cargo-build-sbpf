@@ -3,9 +3,9 @@
 use std::{
     ffi::{OsStr, OsString},
     fs,
-    io::{self, IsTerminal as _},
+    io::{self, IsTerminal as _, Write as _},
     path::{Path, PathBuf},
-    process::{ExitCode, ExitStatus},
+    process::{Command, ExitCode, ExitStatus},
 };
 
 use anyhow::{bail, Context, Result};
@@ -50,11 +50,15 @@ pub struct BuildOptions {
     #[clap(long, value_enum, hide = true)]
     pub arch: Option<SbpfArch>,
 
+    /// CLI only. Write an ELF report and disassembly beside each deploy artifact.
+    #[clap(long = "dump")]
+    pub dump_elf: bool,
+
     /// Dump the linked LLVM module and control-flow graphs into this directory.
     ///
     /// Relative paths are resolved from the build's working directory.
     #[clap(long, value_name = "DIR")]
-    pub dump: Option<PathBuf>,
+    pub debug_dump: Option<PathBuf>,
 
     /// Show the Cargo command and enable Cargo's verbose output.
     #[clap(short, long)]
@@ -85,7 +89,8 @@ impl BuildOptions {
             working_dir: working_dir.into(),
             version: false,
             arch: None,
-            dump: None,
+            dump_elf: false,
+            debug_dump: None,
             verbose: false,
             debug: false,
             simd_0460: false,
@@ -130,6 +135,13 @@ pub fn run_build(options: &BuildOptions) -> Result<ExitCode> {
                 &options.cargo_args,
             )?;
             refresh_deploy(deploy.as_std_path(), &output.programs)?;
+            if options.dump_elf {
+                dump_elf_reports(
+                    &options.working_dir,
+                    deploy.as_std_path(),
+                    &output.programs,
+                )?;
+            }
             Ok(ExitCode::SUCCESS)
         }
         Err(BuildError::CargoFailed(status)) => Ok(child_exit(status)),
@@ -153,6 +165,82 @@ fn refresh_deploy(deploy: &Path, programs: &[ProgramArtifact]) -> Result<()> {
                     deploy.display()
                 )
             })?;
+    }
+    Ok(())
+}
+
+fn dump_elf_reports(
+    working_dir: &Path,
+    deploy: &Path,
+    programs: &[ProgramArtifact],
+) -> Result<()> {
+    if programs.is_empty() {
+        eprintln!("warning: --dump requires a cdylib program");
+        return Ok(());
+    }
+
+    let output = Command::new("rustup")
+        .current_dir(working_dir)
+        .args(["run", "nightly", "rustc", "--print", "target-libdir"])
+        .output()
+        .context("failed to locate nightly's LLVM tools")?;
+    if !output.status.success() {
+        bail!(
+            "failed to locate nightly's LLVM tools: {}",
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        );
+    }
+    let target_libdir = String::from_utf8(output.stdout)
+        .context("nightly target library directory is not valid UTF-8")?;
+    let llvm_bin = Path::new(target_libdir.trim_end())
+        .parent()
+        .context("nightly target library directory has no parent")?
+        .join("bin");
+    let exe_suffix = std::env::consts::EXE_SUFFIX;
+    let readobj = llvm_bin.join(format!("llvm-readobj{exe_suffix}"));
+    let objdump = llvm_bin.join(format!("llvm-objdump{exe_suffix}"));
+    if !readobj.is_file() || !objdump.is_file() {
+        bail!(
+            "--dump requires nightly's llvm-tools component. Run `rustup component add llvm-tools --toolchain nightly`."
+        );
+    }
+
+    for program in programs {
+        let run_tool = |tool: &Path, args: &[&str]| {
+            let output = Command::new(tool)
+                .current_dir(working_dir)
+                .args(args)
+                .arg(&program.elf_path)
+                .output()
+                .with_context(|| {
+                    format!("failed to run {}", tool.display())
+                })?;
+            if !output.status.success() {
+                bail!(
+                    "{} failed for {}: {}",
+                    tool.display(),
+                    program.elf_path.display(),
+                    String::from_utf8_lossy(&output.stderr).trim_end()
+                );
+            }
+            Ok(output.stdout)
+        };
+        let headers = run_tool(
+            &readobj,
+            &["--all", "--elf-output-style=GNU", "--demangle"],
+        )?;
+        let disassembly = run_tool(
+            &objdump,
+            &["--disassemble", "--source", "--demangle", "--print-imm-hex"],
+        )?;
+        let dump = deploy.join(format!("{}-dump.txt", program.name));
+        fs::File::create(&dump)
+            .and_then(|mut file| {
+                file.write_all(&headers)?;
+                file.write_all(&disassembly)
+            })
+            .with_context(|| format!("failed to write {}", dump.display()))?;
+        eprintln!("Wrote {}", dump.display());
     }
     Ok(())
 }
