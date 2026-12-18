@@ -25,8 +25,11 @@ fn check_conflict<T: Copy + Eq>(
     }
 }
 
-fn codegen_flag(flag: &str) -> &str {
-    flag.strip_prefix("-C").unwrap_or(flag).trim_start()
+pub(super) fn codegen_flag(flag: &str) -> &str {
+    flag.strip_prefix("-C")
+        .or_else(|| flag.strip_prefix("--codegen="))
+        .unwrap_or(flag)
+        .trim_start()
 }
 
 impl BuildConfig {
