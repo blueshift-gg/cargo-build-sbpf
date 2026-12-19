@@ -13,7 +13,7 @@ const MINIMUM_LLVM_VERSION: u64 = 23;
 
 /// The sbpf-linker releases this version of cargo-build-sbpf works with.
 /// `setup` installs the newest release that matches.
-const SBPF_LINKER: &str = "^0.2.8";
+const SBPF_LINKER: &str = "^0.3.0";
 
 /// Installs or updates what this version of cargo-build-sbpf needs. Running it
 /// is the consent, so it does not ask.
@@ -309,9 +309,9 @@ mod tests {
                 ),
                 (
                     PathBuf::from("/outdated/sbpf-linker"),
-                    Some(Version::new(0, 2, 7)),
+                    Some(Version::new(0, 2, 8)),
                 ),
-                (compatible.clone(), Some(Version::new(0, 2, 8))),
+                (compatible.clone(), Some(Version::new(0, 3, 0))),
             ],
             &requirement,
         );
