@@ -65,7 +65,7 @@ const CRATE: &str = "solana-compiler-builtins";
 /// at resolution, with a message naming the missing feature, rather than
 /// quietly building strong symbols.
 const DEPENDENCY: &str =
-    "{ version = \"^0.3\", features = [\"weak-linkage\"] }";
+    "{ version = \"^0.4\", features = [\"weak-linkage\"] }";
 
 /// Point this at a directory to relocate the generated package and the
 /// artifact cache.
