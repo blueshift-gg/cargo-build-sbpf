@@ -75,6 +75,7 @@ const CACHE_ENV: &str = "SBPF_COMPILER_BUILTINS_CACHE";
 /// first if the cache has no compatible copy.
 pub(crate) fn ensure(
     working_dir: &Path,
+    toolchain: &str,
     build_config: &BuildConfig,
     unit_graph: &UnitGraph,
     cargo_args: &[OsString],
@@ -101,8 +102,9 @@ pub(crate) fn ensure(
     lock.lock().context("failed to lock the builtins cache")?;
     let package = generate_package(&root)?;
     let (version, identity) =
-        resolve_identity(working_dir, &package, cargo_args)?;
-    let key = cache_key(working_dir, &rustflags, &version, &identity)?;
+        resolve_identity(working_dir, toolchain, &package, cargo_args)?;
+    let key =
+        cache_key(working_dir, toolchain, &rustflags, &version, &identity)?;
 
     let cache = root.join(&key);
     let artifact = cache.join("libsolana_compiler_builtins.rlib");
@@ -111,7 +113,7 @@ pub(crate) fn ensure(
     }
 
     eprintln!("building {CRATE} {identity} for the SBPF toolchain");
-    build(working_dir, &package, &cache, build_config, &rustflags)?;
+    build(working_dir, toolchain, &package, &cache, build_config, &rustflags)?;
 
     if !artifact.is_file() {
         bail!("built {CRATE} but no rlib landed in {}", cache.display());
@@ -191,10 +193,11 @@ fn write_if_changed(path: &Path, contents: &str) -> Result<bool> {
 /// only rebuilds the same release.
 fn resolve_identity(
     working_dir: &Path,
+    toolchain: &str,
     package: &Path,
     cargo_args: &[OsString],
 ) -> Result<(String, String)> {
-    let metadata = metadata_command(working_dir)
+    let metadata = metadata_command(working_dir, toolchain)
         .manifest_path(package.join("Cargo.toml"))
         .other_options(cargo_config_args(cargo_args))
         .exec()
@@ -265,10 +268,11 @@ struct UnitTarget {
 /// `CARGO_PROFILE_*` and `--profile` all count. Nothing is built.
 pub(crate) fn unit_graph(
     working_dir: &Path,
+    toolchain: &str,
     build_config: &BuildConfig,
     cargo_args: &[OsString],
 ) -> Result<UnitGraph, BuildError> {
-    let mut command = cargo_command(working_dir);
+    let mut command = cargo_command(working_dir, toolchain);
     command.arg("build");
     if !build_config.debug && forwarded_profile(cargo_args).is_none() {
         command.arg("--release");
@@ -323,12 +327,13 @@ fn std_profile(unit_graph: &UnitGraph) -> Result<&Profile> {
 /// target first and the matching cfg tables after it.
 pub(super) fn project_rustflags(
     working_dir: &Path,
+    toolchain: &str,
     cargo_args: &[OsString],
     cli_arch: Option<SbpfArch>,
     extra_flags: &[String],
 ) -> Result<Vec<String>> {
     let config_args = cargo_config_args(cargo_args);
-    let output = cargo_command(working_dir)
+    let output = cargo_command(working_dir, toolchain)
         .args(["-Z", "unstable-options", "config", "get"])
         .args(["--format", "json-value"])
         .args(&config_args)
@@ -367,7 +372,7 @@ pub(super) fn project_rustflags(
             .0;
     let mut previous_arch = None;
     loop {
-        let mut command = cargo_command(working_dir);
+        let mut command = cargo_command(working_dir, toolchain);
         command
             .args(["rustc", "-Z", "unstable-options"])
             .args(["--target", BPFEL_TARGET, "--print=cfg"])
@@ -514,6 +519,7 @@ fn rustflags(
 /// version of this tool is part of the key anyway.
 fn cache_key(
     working_dir: &Path,
+    toolchain: &str,
     rustflags: &[String],
     version: &str,
     identity: &str,
@@ -525,11 +531,11 @@ fn cache_key(
 
     let output = Command::new("rustup")
         .current_dir(working_dir)
-        .args(["run", "nightly", "rustc", "-vV"])
+        .args(["run", toolchain, "rustc", "-vV"])
         .output()
         .context("failed to read the nightly rustc version")?;
     if !output.status.success() {
-        bail!("`rustup run nightly rustc -vV` failed");
+        bail!("`rustup run {toolchain} rustc -vV` failed");
     }
     output.stdout.hash(&mut hasher);
 
@@ -548,6 +554,7 @@ fn cache_root(working_dir: &Path) -> Result<PathBuf> {
 /// Builds the package into `cache` and keeps the dependency's rlib.
 fn build(
     working_dir: &Path,
+    toolchain: &str,
     package: &Path,
     cache: &Path,
     build_config: &BuildConfig,
@@ -558,7 +565,7 @@ fn build(
         format!("failed to create {}", target_dir.display())
     })?;
 
-    let mut command = cargo_command(working_dir);
+    let mut command = cargo_command(working_dir, toolchain);
     command.arg("build");
     if !build_config.debug {
         command.arg("--release");
