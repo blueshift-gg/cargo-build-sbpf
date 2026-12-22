@@ -9,10 +9,15 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
+use cargo_metadata::camino::Utf8PathBuf;
 use clap::{Args, ValueEnum};
 use dialoguer::Confirm;
 
-use crate::{build, deploy::deploy_dir_at, BuildError, ProgramArtifact};
+use crate::{
+    build::{build_with_toolchain, selected_nightly},
+    deploy::deploy_dir_at,
+    BuildError, ProgramArtifact,
+};
 
 use crate::build::setup::print_versions;
 pub use crate::build::setup::setup;
@@ -101,12 +106,20 @@ impl BuildOptions {
 
 /// Runs the build CLI, including setup prompts and deployment.
 pub fn run_build(options: &BuildOptions) -> Result<ExitCode> {
+    run_build_with_deploy_dir(options).map(|(status, _)| status)
+}
+
+/// Returns the deployment directory for the host tests.
+pub fn run_build_with_deploy_dir(
+    options: &BuildOptions,
+) -> Result<(ExitCode, Option<Utf8PathBuf>)> {
+    let toolchain = selected_nightly(&options.working_dir)?;
     if options.version {
-        print_versions();
-        return Ok(ExitCode::SUCCESS);
+        print_versions(&toolchain);
+        return Ok((ExitCode::SUCCESS, None));
     }
 
-    let result = match build(options) {
+    let result = match build_with_toolchain(options, Some(&toolchain)) {
         Err(BuildError::ToolchainUnavailable(problem)) => {
             if !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
                 bail!("{problem}\nRun `cargo build-sbpf setup`.");
@@ -122,7 +135,7 @@ pub fn run_build(options: &BuildOptions) -> Result<ExitCode> {
                 bail!("Run `cargo build-sbpf setup` before building.");
             }
             setup()?;
-            build(options)
+            build_with_toolchain(options, Some(&toolchain))
         }
         result => result,
     };
@@ -133,18 +146,20 @@ pub fn run_build(options: &BuildOptions) -> Result<ExitCode> {
                 &options.working_dir,
                 OsStr::new("cargo"),
                 &options.cargo_args,
+                Some(&toolchain),
             )?;
             refresh_deploy(deploy.as_std_path(), &output.programs)?;
             if options.dump_elf {
                 dump_elf_reports(
                     &options.working_dir,
+                    &toolchain,
                     deploy.as_std_path(),
                     &output.programs,
                 )?;
             }
-            Ok(ExitCode::SUCCESS)
+            Ok((ExitCode::SUCCESS, Some(deploy)))
         }
-        Err(BuildError::CargoFailed(status)) => Ok(child_exit(status)),
+        Err(BuildError::CargoFailed(status)) => Ok((child_exit(status), None)),
         Err(BuildError::Other(error)) => Err(error),
         Err(error) => Err(error.into()),
     }
@@ -171,6 +186,7 @@ fn refresh_deploy(deploy: &Path, programs: &[ProgramArtifact]) -> Result<()> {
 
 fn dump_elf_reports(
     working_dir: &Path,
+    toolchain: &str,
     deploy: &Path,
     programs: &[ProgramArtifact],
 ) -> Result<()> {
@@ -181,7 +197,7 @@ fn dump_elf_reports(
 
     let output = Command::new("rustup")
         .current_dir(working_dir)
-        .args(["run", "nightly", "rustc", "--print", "target-libdir"])
+        .args(["run", toolchain, "rustc", "--print", "target-libdir"])
         .output()
         .context("failed to locate nightly's LLVM tools")?;
     if !output.status.success() {
@@ -201,7 +217,7 @@ fn dump_elf_reports(
     let objdump = llvm_bin.join(format!("llvm-objdump{exe_suffix}"));
     if !readobj.is_file() || !objdump.is_file() {
         bail!(
-            "--dump requires nightly's llvm-tools component. Run `rustup component add llvm-tools --toolchain nightly`."
+            "--dump requires nightly's llvm-tools component. Run `rustup component add llvm-tools --toolchain {toolchain}`."
         );
     }
 

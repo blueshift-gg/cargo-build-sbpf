@@ -6,6 +6,8 @@ use std::{
 use anyhow::{Context, Result};
 use cargo_metadata::{camino::Utf8PathBuf, MetadataCommand};
 
+use crate::build::selected_nightly;
+
 /// Where programs go: `deploy` in Cargo's target directory, as with
 /// `cargo build-sbf`. A `--target-dir` passed to Cargo wins over the one
 /// `cargo metadata` reports.
@@ -13,23 +15,32 @@ pub fn deploy_dir(
     cargo: &OsStr,
     cargo_args: &[OsString],
 ) -> Result<Utf8PathBuf> {
-    deploy_dir_at(Path::new("."), cargo, cargo_args)
+    deploy_dir_at(Path::new("."), cargo, cargo_args, None)
 }
 
 pub(crate) fn deploy_dir_at(
     working_dir: &Path,
     cargo: &OsStr,
     cargo_args: &[OsString],
+    toolchain: Option<&str>,
 ) -> Result<Utf8PathBuf> {
     if let Some(dir) = cargo_arg_values(cargo_args, "--target-dir").next() {
         let dir =
             Utf8PathBuf::try_from(path::absolute(working_dir.join(dir))?)?;
         return Ok(dir.join("deploy"));
     }
+    let resolved;
+    let toolchain = match toolchain {
+        Some(toolchain) => toolchain,
+        None => {
+            resolved = selected_nightly(working_dir)?;
+            &resolved
+        }
+    };
     let mut metadata = metadata_command(cargo, cargo_args);
     metadata
         .current_dir(working_dir)
-        .env("RUSTUP_TOOLCHAIN", "nightly")
+        .env("RUSTUP_TOOLCHAIN", toolchain)
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("RUSTFLAGS");
     let target = metadata

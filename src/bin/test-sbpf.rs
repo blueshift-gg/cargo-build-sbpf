@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use cargo_build_sbpf::{cli, deploy_dir, metadata_command, BuildOptions};
+use cargo_build_sbpf::{cli, metadata_command, BuildOptions};
 use cargo_metadata::Package;
 use clap::Parser;
 
@@ -18,10 +18,10 @@ enum CargoCli {
 
 fn main() -> Result<ExitCode> {
     let CargoCli::TestSbpf(options) = CargoCli::parse();
-    let status = cli::run_build(&options)?;
-    if status != ExitCode::SUCCESS || options.version {
+    let (status, deploy_dir) = cli::run_build_with_deploy_dir(&options)?;
+    let Some(deploy_dir) = deploy_dir else {
         return Ok(status);
-    }
+    };
 
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let host_args = host_test_args(&options.cargo_args);
@@ -29,7 +29,7 @@ fn main() -> Result<ExitCode> {
     test.arg("test")
         .args(&host_args)
         .args(test_sbf_features(&cargo, &host_args)?)
-        .env("SBF_OUT_DIR", deploy_dir(&cargo, &options.cargo_args)?);
+        .env("SBF_OUT_DIR", deploy_dir);
     if options.verbose {
         test.arg("--verbose");
     }

@@ -15,6 +15,7 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use cargo_metadata::{Message, MetadataCommand, TargetKind};
+use rustc_version::Channel;
 use toml_edit::Array;
 
 use crate::{BuildOptions, SbpfArch};
@@ -92,6 +93,8 @@ impl From<anyhow::Error> for BuildError {
 ///
 /// Requires a compatible nightly toolchain, Rust standard library sources,
 /// and sbpf-linker.
+/// Honors Rustup's nightly selection for `options.working_dir`, including
+/// an inherited `RUSTUP_TOOLCHAIN`. Stable and beta select rolling nightly.
 /// Diagnostics are streamed as Cargo runs. An explicit JSON message format
 /// also forwards Cargo's stdout. By default, the caller publishes the
 /// returned ELF files.
@@ -111,6 +114,13 @@ impl From<anyhow::Error> for BuildError {
 /// # }
 /// ```
 pub fn build(options: &BuildOptions) -> Result<BuildOutput, BuildError> {
+    build_with_toolchain(options, None)
+}
+
+pub(crate) fn build_with_toolchain(
+    options: &BuildOptions,
+    toolchain: Option<&str>,
+) -> Result<BuildOutput, BuildError> {
     let working_dir = path::absolute(&options.working_dir)
         .context("failed to resolve the build's working directory")?;
     let metadata = fs::metadata(&working_dir).with_context(|| {
@@ -133,10 +143,18 @@ pub fn build(options: &BuildOptions) -> Result<BuildOutput, BuildError> {
         env_flag("RUSTFLAGS")?.as_deref(),
         env_flag(TARGET_RUSTFLAGS)?.as_deref(),
     );
-    let linker_dir = setup::check(&working_dir)
-        .map_err(BuildError::ToolchainUnavailable)?;
+    let selected;
+    let toolchain = match toolchain {
+        Some(toolchain) => toolchain,
+        None => {
+            selected = selected_nightly(&working_dir)?;
+            &selected
+        }
+    };
+    let linker_dir = check_build_tools(&working_dir, toolchain)?;
     let project_flags = builtins::project_rustflags(
         &working_dir,
+        toolchain,
         cargo_args,
         options.arch,
         &extra_flags,
@@ -151,13 +169,18 @@ pub fn build(options: &BuildOptions) -> Result<BuildOutput, BuildError> {
         options.debug,
         &target_rustflags,
     )?;
-    let unit_graph =
-        builtins::unit_graph(&working_dir, &build_config, cargo_args)?;
+    let unit_graph = builtins::unit_graph(
+        &working_dir,
+        toolchain,
+        &build_config,
+        cargo_args,
+    )?;
     // The toolchain owns the compiler builtins: it builds and caches them
     // itself and passes the artifact to the linker. They are deliberately not
     // in the application's Cargo dependency graph.
     let compiler_builtins = builtins::ensure(
         &working_dir,
+        toolchain,
         &build_config,
         &unit_graph,
         cargo_args,
@@ -216,7 +239,7 @@ pub fn build(options: &BuildOptions) -> Result<BuildOutput, BuildError> {
         eprintln!("using Cargo config at {}", path.display());
     }
 
-    let mut command = cargo_command(&working_dir);
+    let mut command = cargo_command(&working_dir, toolchain);
     let mut paths = vec![linker_dir];
     if let Some(path) = env::var_os("PATH") {
         paths.extend(env::split_paths(&path));
@@ -380,23 +403,157 @@ fn collect_programs(
     Ok(programs)
 }
 
-fn cargo_command(working_dir: &Path) -> Command {
+pub(crate) fn selected_nightly(working_dir: &Path) -> Result<String> {
+    let selected =
+        match env_flag("RUSTUP_TOOLCHAIN")?.filter(|name| !name.is_empty()) {
+            Some(name) => Some(name),
+            None => active_toolchain(working_dir)?,
+        };
+    Ok(selected
+        .filter(|toolchain| {
+            is_dated_nightly(toolchain)
+                || setup::compiler_version(working_dir, toolchain, false)
+                    .is_ok_and(|compiler| {
+                        matches!(
+                            compiler.channel,
+                            Channel::Nightly | Channel::Dev
+                        )
+                    })
+        })
+        .unwrap_or_else(|| "nightly".into()))
+}
+
+fn active_toolchain(working_dir: &Path) -> Result<Option<String>> {
+    let output = Command::new("rustup")
+        .current_dir(working_dir)
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["show", "active-toolchain"])
+        .output();
+    let output = match output {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(None)
+        }
+        output => {
+            output.context("failed to query rustup's active toolchain")?
+        }
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for line in stderr.lines() {
+            if line == "error: no active toolchain" {
+                return Ok(None);
+            }
+            if let Some(name) = line
+                .strip_prefix("error: toolchain '")
+                .and_then(|line| line.strip_suffix("' is not installed"))
+            {
+                // A missing dated nightly can be installed by the build.
+                return Ok(Some(name.into()));
+            }
+        }
+        bail!(
+            "failed to query rustup's active toolchain: {}",
+            stderr.trim_end()
+        );
+    }
+
+    let stdout = std::str::from_utf8(&output.stdout)
+        .context("rustup's active toolchain output was not valid UTF-8")?;
+    Ok(stdout.lines().next().filter(|line| !line.is_empty()).map(|line| {
+        // The reason follows the name, which can be a path containing spaces.
+        line.strip_suffix(" (default)")
+            .or_else(|| {
+                [" (overridden by ", " (directory override for "]
+                    .into_iter()
+                    .find_map(|reason| {
+                        line.split_once(reason).map(|(name, _)| name)
+                    })
+            })
+            .unwrap_or(line)
+            .to_owned()
+    }))
+}
+
+fn is_dated_nightly(toolchain: &str) -> bool {
+    toolchain
+        .strip_prefix("nightly-")
+        .and_then(|rest| rest.split_at_checked(10))
+        .is_some_and(|(date, host)| {
+            (host.is_empty() || host.starts_with('-'))
+                && date.bytes().enumerate().all(|(i, byte)| match i {
+                    4 | 7 => byte == b'-',
+                    _ => byte.is_ascii_digit(),
+                })
+        })
+}
+
+fn check_build_tools(
+    working_dir: &Path,
+    toolchain: &str,
+) -> Result<PathBuf, BuildError> {
+    if toolchain == "nightly" {
+        return setup::check(working_dir)
+            .map_err(BuildError::ToolchainUnavailable);
+    }
+    let install = is_dated_nightly(toolchain)
+        && env::var_os("RUSTUP_AUTO_INSTALL").is_none_or(|value| value != "0");
+    let metadata = setup::compiler_version(working_dir, toolchain, install)
+        .with_context(|| {
+            format!("failed to read the Rust version for {toolchain}")
+        })?;
+    if let Err(error) = setup::check_compiler(&metadata) {
+        if toolchain.strip_prefix("nightly-") == Some(metadata.host.as_str()) {
+            return Err(BuildError::ToolchainUnavailable(error));
+        }
+        return Err(anyhow::anyhow!("Toolchain {toolchain}. {error}").into());
+    }
+    let linker = setup::check_linker(working_dir)
+        .map_err(BuildError::ToolchainUnavailable)?;
+    if install {
+        let sysroot = Command::new("rustup")
+            .current_dir(working_dir)
+            .args(["run", toolchain, "rustc", "--print", "sysroot"])
+            .output()
+            .context("failed to locate the pinned toolchain's sysroot")?;
+        if !sysroot.status.success() {
+            return Err(anyhow::anyhow!(
+                "failed to locate the pinned toolchain's sysroot: {}",
+                String::from_utf8_lossy(&sysroot.stderr).trim_end()
+            )
+            .into());
+        }
+        let sysroot = std::str::from_utf8(&sysroot.stdout)
+            .context("the pinned toolchain's sysroot was not valid UTF-8")?;
+        if !Path::new(sysroot.trim_end_matches(['\r', '\n']))
+            .join("lib/rustlib/src/rust/library/Cargo.toml")
+            .is_file()
+        {
+            setup::run(Command::new("rustup").current_dir(working_dir).args(
+                ["component", "add", "rust-src", "--toolchain", toolchain],
+            ))?;
+        }
+    }
+    Ok(linker)
+}
+
+fn cargo_command(working_dir: &Path, toolchain: &str) -> Command {
     let mut command = Command::new("cargo");
     // Global rustflags would bypass the target-specific flags of these builds.
     command
         .current_dir(working_dir)
-        .arg("+nightly")
+        .arg(format!("+{toolchain}"))
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("RUSTFLAGS");
     command
 }
 
-fn metadata_command(working_dir: &Path) -> MetadataCommand {
+fn metadata_command(working_dir: &Path, toolchain: &str) -> MetadataCommand {
     let mut command = MetadataCommand::new();
     command
         .cargo_path("cargo")
         .current_dir(working_dir)
-        .env("RUSTUP_TOOLCHAIN", "nightly")
+        .env("RUSTUP_TOOLCHAIN", toolchain)
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("RUSTFLAGS");
     command

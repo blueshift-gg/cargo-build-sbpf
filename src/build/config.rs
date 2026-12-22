@@ -237,7 +237,7 @@ retry = 3
         .unwrap();
 
         let load = |dir: &Path, cli_arch| {
-            let flags = project_rustflags(dir, &[], cli_arch, &[])?;
+            let flags = project_rustflags(dir, "nightly", &[], cli_arch, &[])?;
             BuildConfig::load(cli_arch, false, false, &flags)
         };
         let loaded = load(&project, None);

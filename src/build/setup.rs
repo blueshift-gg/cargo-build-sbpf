@@ -64,7 +64,7 @@ pub fn setup() -> Result<()> {
 
 /// Shows this tool's, the linker's and the nightly toolchain's versions.
 /// `-V` calls this without building anything.
-pub(crate) fn print_versions() {
+pub(crate) fn print_versions(toolchain: &str) {
     println!("cargo-build-sbpf {}", env!("CARGO_PKG_VERSION"));
 
     let working_dir =
@@ -88,7 +88,7 @@ pub(crate) fn print_versions() {
         None => println!("sbpf-linker not found"),
     }
 
-    match nightly(&working_dir) {
+    match compiler_version(&working_dir, toolchain, false).ok() {
         Some(metadata) => match metadata.llvm_version {
             Some(llvm) => {
                 println!("{} (LLVM {llvm})", metadata.short_version_string)
@@ -104,21 +104,30 @@ pub(crate) fn print_versions() {
 pub(crate) fn check(
     working_dir: &Path,
 ) -> std::result::Result<PathBuf, String> {
-    match nightly(working_dir) {
-        None => return Err("The nightly toolchain is not installed.".into()),
-        Some(metadata) if !nightly_is_new_enough(&metadata) => {
-            let (major, minor, patch) = MINIMUM_NIGHTLY_VERSION;
-            return Err(format!(
-                "Nightly {} with LLVM {} is older than the required {major}.{minor}.{patch} with LLVM {MINIMUM_LLVM_VERSION}.",
-                metadata.semver,
-                metadata
-                    .llvm_version
-                    .map_or("unknown".into(), |version| version.to_string()),
-            ));
-        }
-        Some(_) => {}
-    }
+    let metadata = nightly(working_dir)
+        .ok_or("The nightly toolchain is not installed.")?;
+    check_compiler(&metadata)?;
+    check_linker(working_dir)
+}
 
+pub(super) fn check_compiler(
+    metadata: &VersionMeta,
+) -> std::result::Result<(), String> {
+    if !nightly_is_new_enough(metadata) {
+        let (major, minor, patch) = MINIMUM_NIGHTLY_VERSION;
+        return Err(format!(
+            "Nightly {} with LLVM {} is older than the required {major}.{minor}.{patch} with LLVM {MINIMUM_LLVM_VERSION}.",
+            metadata.semver,
+            metadata.llvm_version.as_ref()
+                .map_or_else(|| "unknown".into(), ToString::to_string),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_linker(
+    working_dir: &Path,
+) -> std::result::Result<PathBuf, String> {
     let requirement = sbpf_linker_requirement();
     let linkers = installed_linkers(working_dir);
     if let Some(linker) =
@@ -149,9 +158,21 @@ pub(crate) fn check(
 }
 
 fn nightly(working_dir: &Path) -> Option<VersionMeta> {
+    compiler_version(working_dir, "nightly", false).ok()
+}
+
+pub(crate) fn compiler_version(
+    working_dir: &Path,
+    toolchain: &str,
+    install: bool,
+) -> rustc_version::Result<VersionMeta> {
     let mut command = Command::new("rustup");
-    command.current_dir(working_dir).args(["run", "nightly", "rustc"]);
-    VersionMeta::for_command(command).ok()
+    command.current_dir(working_dir).arg("run");
+    if install {
+        command.arg("--install");
+    }
+    command.args([toolchain, "rustc"]);
+    VersionMeta::for_command(command)
 }
 
 fn nightly_is_new_enough(metadata: &VersionMeta) -> bool {
@@ -274,7 +295,7 @@ fn install_cargo_binstall() -> Result<()> {
 }
 
 /// Runs a setup step, showing it first.
-fn run(command: &mut Command) -> Result<()> {
+pub(super) fn run(command: &mut Command) -> Result<()> {
     let shown = std::iter::once(command.get_program())
         .chain(command.get_args())
         .map(|arg| arg.to_string_lossy())
