@@ -30,6 +30,8 @@ const SOLANA_COMPILER_BUILTINS_SYMBOLS: &str = concat!(
 
 const BPFEL_TARGET: &str = "bpfel-unknown-none";
 const TARGET_RUSTFLAGS: &str = "CARGO_TARGET_BPFEL_UNKNOWN_NONE_RUSTFLAGS";
+const RUSTC_NO_VECTORIZATION: [&str; 4] =
+    ["-C", "no-vectorize-slp", "-C", "no-vectorize-loops"];
 
 /// Artifacts produced or reused by a successful build.
 #[derive(Debug)]
@@ -208,6 +210,10 @@ pub(crate) fn build_with_toolchain(
 
     let mut rustflags = rustflags!(
         "linker=sbpf-linker",
+        // sBPF legalizes vector IR into scalar code. Disable vectorization
+        // in the linker as well as in rustc.
+        "link-arg=--llvm-args=-vectorize-slp=false",
+        "link-arg=--llvm-args=-vectorize-loops=false",
         format!("link-arg=--export={SOLANA_COMPILER_BUILTINS_SYMBOLS}"),
         format!("link-arg=--llvm-args=-bpf-stack-size={stack_size}"),
         "link-arg=--llvm-args=--bpf-max-stores-per-memfunc=5",
@@ -225,6 +231,7 @@ pub(crate) fn build_with_toolchain(
         "-Z",
         "pre-link-arg=--cpu-features=+allows-misaligned-mem-access",
     );
+    rustflags.extend(RUSTC_NO_VECTORIZATION.map(str::to_owned));
     rustflags.extend(target_cfg_rustflags(build_config.arch));
     if !has_arch {
         rustflags.extend(["-C".into(), format!("link-arg=--arch={arch}")]);

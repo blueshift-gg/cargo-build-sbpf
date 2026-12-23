@@ -49,7 +49,7 @@ use super::{
     append_rustflags, cargo_command,
     config::{codegen_flag, forwarded_profile, BuildConfig},
     metadata_command, target_cfg_rustflags, BuildError, BPFEL_TARGET,
-    TARGET_RUSTFLAGS,
+    RUSTC_NO_VECTORIZATION, TARGET_RUSTFLAGS,
 };
 
 const CRATE: &str = "solana-compiler-builtins";
@@ -483,6 +483,7 @@ fn rustflags(
     .map(str::to_string)
     .collect();
     flags.extend_from_slice(project);
+    flags.extend(RUSTC_NO_VECTORIZATION.map(str::to_owned));
     let project_opt_level = project
         .iter()
         .rev()
