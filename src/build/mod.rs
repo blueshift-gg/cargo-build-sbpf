@@ -215,7 +215,13 @@ pub(crate) fn build_with_toolchain(
         "link-arg=--llvm-args=--disable-ldsx",
         "link-arg=--llvm-args=--disable-movsx",
         "link-arg=--llvm-args=--disable-bswap",
-        "link-arg=--llvm-args=--disable-gotol";
+        "link-arg=--llvm-args=--disable-gotol",
+        // sBPF has no vector registers, but upstream LLVM's BPF cost model
+        // lets the SLP vectorizer form <2 x i64> operations that codegen then
+        // scalarizes with extra moves and spills. Disable it in rustc and in
+        // the linker, whose LTO pipeline would otherwise vectorize again.
+        "no-vectorize-slp",
+        "link-arg=--llvm-args=-vectorize-slp=false";
         pre_link_flag.to_string_lossy(),
         pre_link_arg.to_string_lossy(),
         // Code is generated in the linker. This comes before the
