@@ -221,7 +221,12 @@ pub(crate) fn build_with_toolchain(
         // scalarizes with extra moves and spills. Disable it in rustc and in
         // the linker, whose LTO pipeline would otherwise vectorize again.
         "no-vectorize-slp",
-        "link-arg=--llvm-args=-vectorize-slp=false";
+        "link-arg=--llvm-args=-vectorize-slp=false",
+        // LLVM's default SelectionDAG scheduler (ILP) hoists independent
+        // loads ahead of their uses to overlap latency on superscalar CPUs.
+        // sBPF charges per instruction and has only ten registers, so the
+        // hoisted values are spilled and reloaded. Keep source order.
+        "link-arg=--llvm-args=-pre-RA-sched=source";
         pre_link_flag.to_string_lossy(),
         pre_link_arg.to_string_lossy(),
         // Code is generated in the linker. This comes before the
