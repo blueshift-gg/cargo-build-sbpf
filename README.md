@@ -18,10 +18,13 @@ cargo build-sbpf setup
 
 ```text
 USAGE:
-    cargo {build-sbpf | test-sbpf} [OPTIONS] [-- <CARGO_ARGS>...]
+    cargo build-sbpf [OPTIONS] [-- <CARGO_ARGS>...]
+    cargo test-sbpf  [OPTIONS] [CARGO_TEST_ARGS]... [-- <TEST_ARGS>...]
 
 ARGUMENTS:
-    [CARGO_ARGS]...    Arguments passed directly to the nightly Cargo build
+    [CARGO_ARGS]...         Arguments passed directly to the nightly Cargo build (`build-sbpf`)
+    [CARGO_TEST_ARGS]...    Arguments forwarded to `cargo test` (`test-sbpf`)
+    [TEST_ARGS]...          Arguments forwarded to the test binary (`test-sbpf`)
 
 OPTIONS:
         --dump               Write an ELF report and disassembly beside each program
@@ -34,8 +37,9 @@ OPTIONS:
 
 Both commands accept the same options and use the same SBPF build
 configuration. Builds require sBPF v3. Selecting v0 returns an error.
-`cargo test-sbpf` runs `cargo test` after a successful SBPF
-build, using the selected packages and features and Cargo's default test profile.
+`cargo test-sbpf` builds the sBPF program with the shared Cargo options
+(package, feature, manifest, and workspace flags) and forwards
+`[CARGO_TEST_ARGS]...` and `[-- <TEST_ARGS>...]` directly to `cargo test`.
 
 Programs go to `deploy` in Cargo's target directory (`target/deploy` by
 default). `cargo test-sbpf` sets `SBF_OUT_DIR` to that directory so host
