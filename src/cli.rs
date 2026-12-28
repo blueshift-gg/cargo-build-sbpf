@@ -66,8 +66,8 @@ pub struct BuildOptions {
     pub debug_dump: Option<PathBuf>,
 
     /// Show the Cargo command and enable Cargo's verbose output.
-    #[clap(short, long)]
-    pub verbose: bool,
+    #[clap(short, long, action = clap::ArgAction::Count)]
+    pub verbose: u8,
 
     /// Build in debug mode.
     #[clap(long)]
@@ -96,7 +96,7 @@ impl BuildOptions {
             arch: None,
             dump_elf: false,
             debug_dump: None,
-            verbose: false,
+            verbose: 0,
             debug: false,
             simd_0460: false,
             cargo_args: Vec::new(),

@@ -268,7 +268,7 @@ pub(crate) fn build_with_toolchain(
             None => build_config.lto_config(),
         });
     command.args(cargo_args);
-    if options.verbose {
+    for _ in 0..options.verbose {
         command.arg("--verbose");
     }
     // Cargo reports artifacts even when it reuses a previous build.
@@ -279,7 +279,7 @@ pub(crate) fn build_with_toolchain(
     command.env_remove(TARGET_RUSTFLAGS);
     append_rustflags(&mut command, &extra_flags);
 
-    if options.verbose {
+    if options.verbose > 0 {
         let display_arg = |arg: &OsStr| {
             let arg = arg.to_string_lossy();
             if !arg.is_empty()
